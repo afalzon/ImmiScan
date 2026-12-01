@@ -1,0 +1,289 @@
+import base64
+import io
+import json
+import os
+import tempfile
+import threading
+import time
+import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+from PIL import Image, ImageDraw
+
+from immiscan import imaging
+from immiscan.engine import Engine
+from immiscan.immich import ImportFailure, prepare_upload
+from immiscan.store import Store, metadata
+from immiscan.web import create_app
+
+
+def scan_image(backing="#ff00ff"):
+    image = Image.new("RGB", (1200, 900), backing)
+    draw = ImageDraw.Draw(image)
+    draw.rectangle((100, 100, 450, 450), fill="#163d79")
+    draw.rectangle((650, 400, 1100, 800), fill="#2b6f41")
+    draw.rectangle((125, 125, 175, 175), fill="red")
+    return image
+
+
+class Fixture(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp.name)
+        self.inbox = self.root / "input"
+        self.inbox.mkdir()
+        self.store = Store(self.root / "data", self.inbox)
+        self.engine = Engine(self.store)
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def source(self):
+        path = self.inbox / "test.png"
+        scan_image().save(path)
+        os.utime(path, (time.time() - 10, time.time() - 10))
+        return path
+
+
+class ImageTests(Fixture):
+    def test_detects_two_photos_and_margin_is_per_photo(self):
+        image = scan_image()
+        regions = imaging.detect(image, self.store.config())
+        self.assertEqual(len(regions), 2)
+        first = imaging.crop(image, regions[0], 0)
+        self.assertAlmostEqual(first.width, 350, delta=5)
+        self.assertAlmostEqual(first.height, 350, delta=5)
+        inset = imaging.crop(image, regions[0], -0.1)
+        self.assertAlmostEqual(inset.width / first.width, .8, delta=.01)
+
+    def test_edge_detection_without_backing_and_no_silent_fallback(self):
+        config = self.store.config()
+        config["backing_enabled"] = False
+        self.assertEqual(len(imaging.detect(scan_image("white"), config)), 2)
+        with self.assertRaisesRegex(ValueError, "No separate photo"):
+            imaging.detect(Image.new("RGB", (500, 500), "white"), config)
+
+    def test_crop_preserves_orientation_and_deskews(self):
+        canvas = Image.new("RGB", (800, 600), "#ff00ff")
+        rectangle = Image.new("RGB", (300, 180), "blue")
+        ImageDraw.Draw(rectangle).rectangle((0, 0, 70, 50), fill="red")
+        tilted = rectangle.rotate(-8, expand=True, fillcolor="#ff00ff")
+        canvas.paste(tilted, (150, 150))
+        regions = imaging.detect(canvas, self.store.config())
+        result = imaging.crop(canvas, regions[0], -0.01)
+        self.assertGreater(result.width, result.height)
+        r, g, b = result.getpixel((20, 20))
+        self.assertGreater(r, 200)
+        self.assertLess(b, 50)
+
+    def test_rejects_nonfinite_crop_coordinates(self):
+        for value in (float("nan"), float("inf"), True, -5):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                imaging.validate_regions([{"x": value, "y": .5, "w": .5, "h": .5, "angle": 0}])
+
+
+class ModeTests(Fixture):
+    def test_manual_waits_and_watcher_does_not_duplicate_on_restart(self):
+        source = self.source()
+        original = source.read_bytes()
+        self.engine.tick()
+        self.engine.tick()
+        scans = self.store.rows("scans")
+        self.assertEqual(len(scans), 1)
+        self.assertEqual(scans[0]["status"], "inbox")
+        self.assertEqual(self.store.rows("photos"), [])
+        self.assertEqual(source.read_bytes(), original)
+        restarted = Engine(Store(self.store.root, self.inbox))
+        restarted.tick()
+        restarted.tick()
+        self.assertEqual(len(self.store.rows("scans")), 1)
+
+    def test_semi_crops_but_does_not_upload(self):
+        self.store.save_config({"mode": "semi"})
+        self.source()
+        self.engine.tick()
+        self.engine.tick()
+        self.engine.tick()
+        self.assertEqual(len(self.store.rows("photos")), 2)
+        self.assertEqual({p["status"] for p in self.store.rows("photos")}, {"review"})
+
+    def test_failed_detection_waits_for_manual_regions(self):
+        path = self.inbox / "blank.png"
+        Image.new("RGB", (500, 500), "#ff00ff").save(path)
+        scan_id = self.engine.ingest(path)
+        with self.assertRaises(ValueError):
+            self.engine.process(scan_id)
+        self.assertEqual(self.store.item("scans", scan_id)["status"], "error")
+        self.engine.process(scan_id, [{"x": .5, "y": .5, "w": 1, "h": 1, "angle": 0}])
+        self.assertEqual(len(self.store.rows("photos")), 1)
+
+    def test_partial_date_validation(self):
+        self.assertTrue(metadata({"date": "1975"})["approximate"])
+        self.assertFalse(metadata({"date": "1975-06-05"})["approximate"])
+        for date in ("1975-02-29", "1975-13", "0000", "yesterday"):
+            with self.subTest(date=date), self.assertRaises(ValueError):
+                metadata({"date": date})
+
+
+class FakeImmich(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def respond(self, code, body):
+        content = json.dumps(body).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(content)))
+        self.end_headers()
+        self.wfile.write(content)
+
+    def do_GET(self):
+        self.respond(200, {"version": self.server.version})
+
+    def do_POST(self):
+        self.server.uploads += 1
+        self.server.upload_body = self.rfile.read(int(self.headers["Content-Length"]))
+        self.respond(201, {"id": "asset-1", "status": "created"})
+
+    def do_PUT(self):
+        data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if self.path == "/api/tags":
+            self.server.tags = data["tags"]
+            if self.server.fail_tags:
+                self.respond(403, {"message": "Missing required permission: tag.create"})
+            else:
+                self.respond(200, [{"id": str(i), "value": name} for i, name in enumerate(data["tags"])])
+        else:
+            self.server.assignments += 1
+            self.respond(200, [{"id": "asset-1", "success": True}])
+
+
+class ImportTests(Fixture):
+    def setUp(self):
+        super().setUp()
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), FakeImmich)
+        self.server.version = "3.0.0"
+        self.server.uploads = 0
+        self.server.assignments = 0
+        self.server.fail_tags = False
+        self.thread = threading.Thread(target=self.server.serve_forever)
+        self.thread.start()
+        self.store.save_config({"server_url": f"http://127.0.0.1:{self.server.server_port}",
+                                "api_key": "test-key", "default_date": "1975-06", "default_tags": "family"})
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.thread.join()
+        self.server.server_close()
+        super().tearDown()
+
+    def photo(self):
+        scan_id = self.engine.ingest(self.source())
+        self.engine.process(scan_id)
+        return self.store.rows("photos")[0]["id"]
+
+    def test_import_verifies_tags_and_preserves_original(self):
+        photo_id = self.photo()
+        path = Path(self.store.item("photos", photo_id)["path"])
+        original = path.read_bytes()
+        self.engine.import_photo(photo_id)
+        self.assertEqual(self.store.item("photos", photo_id)["status"], "imported")
+        self.assertEqual(path.read_bytes(), original)
+        self.assertEqual(set(self.server.tags), {"scanned", "new", "family", "date-approximate"})
+        self.assertEqual(self.server.assignments, 4)
+        self.assertNotIn(b'deviceAssetId', self.server.upload_body)
+        self.assertIn(b'filename="test_01.jpg"', self.server.upload_body)
+        self.engine.import_photo(photo_id)
+        self.assertEqual(self.server.uploads, 1)
+
+    def test_tag_failure_is_visible_and_retry_does_not_reupload(self):
+        photo_id = self.photo()
+        self.server.fail_tags = True
+        with self.assertRaisesRegex(ImportFailure, "tag.create"):
+            self.engine.import_photo(photo_id)
+        self.assertEqual(self.store.item("photos", photo_id)["status"], "error")
+        with self.assertRaisesRegex(ValueError, "already uploaded"):
+            self.engine.update_photo(photo_id, {"tags": "different"})
+        self.server.fail_tags = False
+        self.engine.import_photo(photo_id)
+        self.assertEqual(self.server.uploads, 1)
+        self.assertEqual(self.store.item("photos", photo_id)["status"], "imported")
+
+    def test_v2_upload_uses_legacy_device_fields(self):
+        self.server.version = "2.5.0"
+        self.engine.import_photo(self.photo())
+        self.assertIn(b'deviceAssetId', self.server.upload_body)
+
+    def test_fully_automatic_processes_and_imports(self):
+        self.store.save_config({"mode": "automatic"})
+        self.source()
+        for _ in range(5):
+            self.engine.tick()
+        photos = self.store.rows("photos")
+        self.assertEqual(len(photos), 2)
+        self.assertEqual({p["status"] for p in photos}, {"imported"})
+        self.assertEqual(self.server.uploads, 2)
+
+    def test_new_is_not_embedded_and_capture_precision_is_preserved(self):
+        import subprocess
+
+        source, target = self.inbox / "photo.jpg", self.inbox / "upload.jpg"
+        Image.new("RGB", (80, 60), "blue").save(source)
+        prepare_upload(source, target, metadata({"date": "1975-06", "tags": "new, family"}))
+        result = subprocess.run(["exiftool", "-json", "-DateTimeOriginal", "-OffsetTimeOriginal",
+                                 "-Keywords", "-TagsList", str(target)], check=True, capture_output=True, text=True)
+        info = json.loads(result.stdout)[0]
+        self.assertEqual(info["DateTimeOriginal"], "1975:06:01 12:00:00")
+        self.assertEqual(info["OffsetTimeOriginal"], "+00:00")
+        self.assertNotIn("new", info["Keywords"])
+        self.assertIn("scanned", info["TagsList"])
+
+
+class WebTests(Fixture):
+    def setUp(self):
+        super().setUp()
+        self.app = create_app(self.store.root, self.inbox, "test-password")
+        self.client = self.app.test_client()
+        self.headers = {"Authorization": "Basic " + base64.b64encode(b"admin:test-password").decode(),
+                        "Origin": "http://localhost", "X-ImmiScan": "1"}
+
+    def test_authentication_and_origin_protection(self):
+        self.assertEqual(self.client.get("/api/settings").status_code, 401)
+        headers = dict(self.headers, Origin="http://other-site")
+        self.assertEqual(self.client.post("/api/settings", json={}, headers=headers).status_code, 403)
+        self.assertEqual(self.client.get("/health").status_code, 200)
+
+    def test_secret_is_not_returned_and_blank_keeps_it(self):
+        result = self.client.post("/api/settings", json={"api_key": "private-key"}, headers=self.headers)
+        self.assertEqual(result.status_code, 200)
+        self.assertNotIn("private-key", result.get_data(as_text=True))
+        result = self.client.post("/api/settings", json={"api_key": "", "margin": -.05}, headers=self.headers)
+        self.assertTrue(result.json["api_key_set"])
+        self.assertEqual(self.store.config()["api_key"], "private-key")
+
+    def test_paths_are_constrained_and_overlaps_rejected(self):
+        for data in ({"inbox": "/etc"}, {"originals": "/tmp"}, {"cropped": str(self.store.root)}):
+            result = self.client.post("/api/settings", json=data, headers=self.headers)
+            self.assertEqual(result.status_code, 400)
+        result = self.client.post("/api/settings", json={"mode": "automatic"}, headers=self.headers)
+        self.assertEqual(result.status_code, 400)
+
+    def test_upload_to_manual_crop_and_restart_persistence(self):
+        buffer = io.BytesIO()
+        scan_image().save(buffer, "PNG")
+        buffer.seek(0)
+        result = self.client.post("/api/upload", data={"scan": (buffer, "scan.png")}, headers=self.headers)
+        self.assertEqual(result.status_code, 200)
+        scan_id = result.json["id"]
+        result = self.client.post(f"/api/scans/{scan_id}/detect", json={}, headers=self.headers)
+        self.assertEqual(len(result.json["regions"]), 2)
+        result = self.client.post(f"/api/scans/{scan_id}/process", json={"regions": result.json["regions"]}, headers=self.headers)
+        self.assertEqual(result.status_code, 200)
+        self.app.extensions["engine"].tick()
+        restarted = Store(self.store.root, self.inbox)
+        self.assertEqual(len(restarted.rows("photos")), 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

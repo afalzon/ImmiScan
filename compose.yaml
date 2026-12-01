@@ -1,0 +1,20 @@
+services:
+  immiscan:
+    build: .
+    image: immiscan:local
+    user: "${PUID:-1000}:${PGID:-1000}"
+    environment:
+      IMMISCAN_PASSWORD: ${IMMISCAN_PASSWORD:?Set a strong IMMISCAN_PASSWORD in .env}
+      TZ: ${TZ:-UTC}
+    ports:
+      - "${BIND_ADDRESS:-127.0.0.1}:${PORT:-8088}:8088"
+    volumes:
+      - ${SCAN_PATH:-./input}:/input:ro
+      - ${DATA_PATH:-./data}:/data
+    restart: unless-stopped
+    stop_grace_period: 30s
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8088/health')"]
+      interval: 30s
+      timeout: 5s
+      retries: 3

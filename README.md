@@ -1,0 +1,184 @@
+# ImmiScan
+
+**Scanned photos, sorted and imported.**
+
+Turn flatbed scans into an organised Immich library. ImmiScan combines
+multi-photo cropping, straightening, review, tagging and import in one
+container with a keyboard-friendly web interface.
+
+Early-stage software: test with copies before enabling unattended imports.
+ImmiScan is an independent project, not affiliated with Immich.
+
+## One workflow, three modes
+
+| Mode | Behaviour |
+| --- | --- |
+| Manual (default) | Scans wait for you to detect or draw crops, adjust margins and deskew, then create photos. Review dates/tags before importing. |
+| Semi automatic | New scans are cropped/straightened automatically. Review the resulting photos and click Import when ready. |
+| Fully automatic | Detect photos, crop/straighten, apply default tags/date and upload to Immich without review. Errors stop that item for manual attention. |
+
+Switch modes in **Settings**. Fully automatic mode also processes existing
+waiting scans and photos. It does not retry failed items indefinitely.
+
+### Tabs
+
+- **Scanned / uploaded** — watched-folder scans and browser uploads, with a
+  multi-region crop editor. Drag a rectangle for each photo, or detect
+  outlines. Adjust the centre, dimensions and deskew angle numerically.
+- **Cropped & rotated** — review the results, rotate by 90°, enter dates and
+  tags, save with Enter, or import. The queue survives restarts.
+- **Imported** — local history, retained cropped photos and review details.
+- **Settings** — processing mode, backing colour/tolerance, per-photo
+  margin, minimum area, directories, defaults and Immich connection.
+
+Multiple separate photos per scan are supported. Coloured backing sheets
+work best; without a sheet, ImmiScan tries rectangular edge detection.
+Touching, overlapping or low-contrast photos may need manually drawn crops.
+Automatic outlines are estimates, not guaranteed correct crops. No outlines
+means a visible error, never a silent whole-scan upload.
+
+## Quick start (Docker Compose)
+
+Requires Docker with Compose. Images are built locally from source; there
+is no prebuilt image release yet. Python 3.12 and ExifTool are included in
+the container. Native dependencies have AMD64/ARM64 wheels, but test your
+NAS architecture before deployment.
+
+```sh
+git clone https://github.com/afalzon/ImmiScan.git
+cd ImmiScan
+cp .env.example .env
+mkdir -p input data
+```
+
+Edit `.env`:
+
+```dotenv
+IMMISCAN_PASSWORD=choose-a-long-random-password
+PUID=1000
+PGID=1000
+TZ=UTC
+BIND_ADDRESS=127.0.0.1
+PORT=8088
+SCAN_PATH=./input
+DATA_PATH=./data
+```
+
+Set `PUID`/`PGID` to an account with **read** access to the scanner folder
+and **write** access to the data folder. Pre-create those host folders with
+the correct permissions. Do not run both ImmiScan and another automatic
+processor against the same inbox unless you intentionally want both outputs.
+
+```sh
+docker compose up -d --build
+docker compose logs -f
+```
+
+Open `http://localhost:8088` on the Docker host. Username: **admin**.
+Password: `IMMISCAN_PASSWORD` from `.env`. This is separate from Immich.
+
+### NAS / remote access
+
+- Set `SCAN_PATH` to your NAS scanner inbox and `DATA_PATH` to a **new**
+  dedicated ImmiScan data directory. Existing photo-processor/review
+  directories are not migrated automatically.
+- To access `http://YOUR_NAS_IP:8088` over a trusted LAN, set `BIND_ADDRESS`
+  to that NAS IP and recreate the container. Choose a different `PORT` if
+  another app already uses 8088.
+- The default binds localhost only. A safer remote option is
+  `ssh -L 8088:127.0.0.1:8088 your-user@your-nas`, then browse localhost.
+- For regular use, put it behind an HTTPS reverse proxy. Preserve the Host
+  and Origin headers. Plain HTTP Basic authentication is not encrypted;
+  never expose it directly to the internet or an untrusted network.
+
+Configure your Immich URL and API key in the web interface, then test the
+connection. They are not required just to scan and crop. After upgrading
+source, rebuild with `docker compose up -d --build`.
+
+## Immich integration
+
+Supports the Immich 2.x/3.x upload and tagging API shapes. Give an API key
+from the destination account these permissions:
+
+```text
+server.about
+asset.upload
+tag.create
+tag.asset
+```
+
+Enable **Account Settings → Features → Tags** in Immich. ImmiScan uploads
+to the account that owns the key; it does not need an administrator key or
+permission to delete assets, pause jobs, or manage albums.
+
+Each import gets:
+
+- `scanned` — a permanent source tag;
+- `new` — a temporary review marker; remove it in Immich after checking
+  dates/details and assigning faces;
+- your default and per-photo tags;
+- `date-approximate` when the date is partial or marked approximate.
+
+Permanent tags and capture dates are embedded in an upload copy using
+ExifTool. `new` is **not** embedded, so metadata extraction does not
+reintroduce the review marker from the JPEG.
+
+Enter a date as `YYYY`, `YYYY-MM` or `YYYY-MM-DD`, or leave it blank.
+Missing month/day use January/1st; partial dates are marked approximate.
+The original date precision is kept in ImmiScan's database. Known dates
+are written at noon UTC with an explicit timezone; check historical dates
+in your Immich display timezone. Unknown dates are not inferred from scan
+filenames or the scanner clock; Immich may show the upload date. Automatic
+mode uses the default date only if you explicitly set one.
+
+An item is marked Imported only after Immich returns its asset ID and
+confirms each tag assignment. If tags fail after upload, the asset ID is
+saved: retrying finishes tags without uploading again. Uploaded items
+cannot be edited locally; correct them in Immich. A connection loss before
+an asset ID is returned can require a retry; Immich's checksum duplicate
+detection provides additional protection, but verify your library. If Immich
+identifies an existing duplicate, ImmiScan applies the requested tags to that
+existing asset; it does not overwrite its existing date or metadata.
+
+## Files, persistence and limits
+
+- `/input` is a read-only mount for the scanner inbox. Only files directly
+  inside the configured inbox are watched, not recursive subfolders.
+  A file must have an unchanged size/mtime across polls and be at least
+  five seconds old. Prefer scanner software that writes a temporary name
+  and atomically renames it when complete.
+- ImmiScan copies scans to `/data/originals`; it never deletes or changes
+  inbox originals. A persistent source fingerprint prevents repeated
+  imports of an unchanged file. Replacing/modifying it is a new scan.
+- `/data/cropped` contains generated JPEGs. Review data, history, settings
+  and the API key live in `/data/immiscan.sqlite3`.
+- The web UI can choose an inbox **inside `/input`** and non-overlapping
+  output folders **inside `/data`**. Host paths/mounts must be changed in
+  Compose. Changing output folders affects new files, not existing ones.
+- Back up **all of `/data`**, the scanner originals and your Immich database
+  and library. Keep the database private: its saved API key is plaintext,
+  protected by filesystem permissions, not encrypted. API responses never
+  return the saved key; a blank key field keeps it unless explicitly cleared.
+- JPEG, PNG, single-page TIFF and BMP inputs; RGB JPEG outputs. Up to
+  100 MiB per browser upload and 60 million pixels per scan. Multi-page
+  TIFFs must be split first. ICC profiles and scanner metadata are not
+  preserved in cropped JPEGs; the source scan is retained unchanged.
+- Only one ImmiScan process/container may use a data directory. The worker
+  is serial; interrupted operations are marked for retry after restart.
+  There is no automatic deletion/retention policy.
+
+## Development
+
+```sh
+docker build -t immiscan:test .
+docker run --rm -v "$PWD/tests:/app/tests:ro" immiscan:test \
+  python -m unittest discover -s tests -v
+```
+
+Tests generate synthetic scans and use a local mock Immich server; no
+private images or real API credentials are required. The same test command
+runs in CI.
+
+## Licence
+
+[MIT](LICENSE). Runtime dependencies retain their respective licences.

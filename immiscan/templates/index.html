@@ -1,0 +1,124 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>ImmiScan — Scanned photos, sorted and imported.</title>
+  <link rel="stylesheet" href="/static/style.css">
+  <script src="/static/app.js" defer></script>
+</head>
+<body>
+  <header>
+    <div><h1>ImmiScan</h1><p>Scanned photos, sorted and imported.</p></div>
+    <span id="modeBadge" class="badge">Manual</span>
+  </header>
+  <nav aria-label="Workflow">
+    <button data-tab="scans" class="selected">Scanned / uploaded <span id="scanCount"></span></button>
+    <button data-tab="photos">Cropped &amp; rotated <span id="photoCount"></span></button>
+    <button data-tab="imported">Imported <span id="importCount"></span></button>
+    <button data-tab="settings">Settings</button>
+  </nav>
+  <main>
+    <div id="notice" role="status" aria-live="polite"></div>
+    <div id="activity" class="muted"></div>
+    <section id="workspace">
+      <aside class="card">
+        <div class="toolbar">
+          <label class="button secondary" id="uploadLabel">Upload scan<input id="upload" type="file" accept=".jpg,.jpeg,.png,.tif,.tiff,.bmp" hidden multiple></label>
+          <button id="importAll" hidden>Import queue</button>
+        </div>
+        <div id="items" class="items"></div>
+        <p id="empty" class="muted">No scans yet. Upload a scan or add one to your watched folder.</p>
+      </aside>
+      <div>
+        <div class="viewer">
+          <canvas id="canvas" aria-label="Scan crop editor"></canvas>
+          <img id="photo" alt="Selected photo" hidden>
+          <p id="viewerEmpty">Select an image to get started.</p>
+        </div>
+        <p id="selectedName" class="muted"></p>
+        <div id="scanTools" class="card" hidden>
+          <h2>Find your photos</h2>
+          <p>Detect outlines or drag on the image to draw each photo. Select a region below to adjust it. Originals are always kept.</p>
+          <div class="toolbar">
+            <button id="detect">Detect photos</button>
+            <button id="whole" class="secondary">Use whole image</button>
+            <button id="clear" class="secondary">Clear crops</button>
+          </div>
+          <div id="regions" class="regions"></div>
+          <div id="regionEditor" hidden>
+            <div class="grid five">
+              <label>Centre X (%)<input id="rx" type="number" step="0.1" min="0" max="100"></label>
+              <label>Centre Y (%)<input id="ry" type="number" step="0.1" min="0" max="100"></label>
+              <label>Width (%)<input id="rw" type="number" step="0.1" min="0.5" max="150"></label>
+              <label>Height (%)<input id="rh" type="number" step="0.1" min="0.5" max="150"></label>
+              <label>Deskew (degrees)<input id="ra" type="number" step="0.1" min="-180" max="180"></label>
+            </div>
+            <button id="removeRegion" class="secondary">Remove selected crop</button>
+          </div>
+          <button id="process" class="primary">Create cropped photos</button>
+        </div>
+        <form id="review" class="card" hidden>
+          <h2>Review photo</h2>
+          <div class="grid">
+            <label>When was it taken?<input id="date" type="text" placeholder="YYYY, YYYY-MM or YYYY-MM-DD" autocomplete="off"></label>
+            <label>Tags<input id="tags" type="text" placeholder="family, beach, holidays" autocomplete="off"></label>
+          </div>
+          <label class="check"><input id="approximate" type="checkbox"> Date is approximate</label>
+          <p class="muted">Unknown dates can stay blank. Every import gets <strong>scanned</strong> and <strong>new</strong>. Remove new in Immich after checking faces and details.</p>
+          <div class="toolbar">
+            <button id="save" type="submit">Save &amp; next</button>
+            <button id="rotate" type="button" class="secondary">Rotate 90°</button>
+            <button id="importOne" type="button">Save &amp; import</button>
+            <button id="skip" type="button" class="secondary">Next</button>
+          </div>
+          <p class="muted">Tab between fields. Enter saves and advances. Partial uploads are locked; retry their import to finish tagging.</p>
+        </form>
+        <div id="importedInfo" class="card" hidden></div>
+      </div>
+    </section>
+    <form id="settings" class="card settings" hidden>
+      <h2>Processing &amp; connection</h2>
+      <div class="grid">
+        <label>Processing mode<select name="mode">
+          <option value="manual">Manual — review crops before processing</option>
+          <option value="semi">Semi automatic — crop, then wait for review</option>
+          <option value="automatic">Fully automatic — crop, tag and import</option>
+        </select></label>
+        <label>Server display name<input name="server_name" required maxlength="80"></label>
+      </div>
+      <p class="warning">Fully automatic mode processes existing waiting items too. Detection can be wrong: test your backing and margins in manual mode first. Failed items wait for your intervention.</p>
+      <div class="grid">
+        <label>Immich server URL<input name="server_url" type="url" placeholder="https://photos.example.com"></label>
+        <label>API key<input name="api_key" type="password" autocomplete="new-password" placeholder="Leave blank to keep saved key"></label>
+      </div>
+      <p id="keyStatus" class="muted"></p>
+      <label class="check"><input name="clear_api_key" type="checkbox"> Remove saved API key</label>
+      <p class="muted">Required permissions: server.about, asset.upload, tag.create, tag.asset. Photos belong to the key's account. Enable Tags in Immich Account Settings → Features.</p>
+      <h2>Crop detection</h2>
+      <label class="check"><input name="backing_enabled" type="checkbox"> Use a coloured backing sheet</label>
+      <div class="grid">
+        <label>Backing colour<input name="backing_colour" type="color"></label>
+        <label>Colour tolerance (1–200)<input name="colour_tolerance" type="number" min="1" max="200"></label>
+        <label>Margin (%)<input name="margin" type="number" step="0.1" min="-30" max="20"></label>
+        <label>Minimum photo area (% of scan)<input name="min_photo_area" type="number" min="0.5" max="90" step="0.1"></label>
+      </div>
+      <p class="muted">Positive margins expand each crop; negative margins trim its edges. No backing sheet uses edge detection. Touching or overlapping photos may need manually drawn regions.</p>
+      <h2>Defaults &amp; folders</h2>
+      <div class="grid">
+        <label>Default tags<input name="default_tags" placeholder="family archive"></label>
+        <label>Default capture date<input name="default_date" placeholder="Leave blank if unknown"></label>
+      </div>
+      <label class="check"><input name="watch_enabled" type="checkbox"> Watch the inbox for new scans</label>
+      <label>Inbox directory (inside /input)<input name="inbox" required></label>
+      <div class="grid">
+        <label>Originals directory (inside /data)<input name="originals" required></label>
+        <label>Cropped directory (inside /data)<input name="cropped" required></label>
+      </div>
+      <p class="muted">These are paths inside the container. Host NAS paths are mapped in Compose. Folder changes affect new files only; existing files are not moved. Keep /data backed up, including its private database and saved API key.</p>
+      <div class="toolbar"><button type="submit">Save settings</button><button type="button" id="test" class="secondary">Test saved connection</button></div>
+    </form>
+  </main>
+  <footer>ImmiScan · Originals preserved. Memories rediscovered.</footer>
+</body>
+</html>

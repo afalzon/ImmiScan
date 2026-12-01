@@ -1,0 +1,13 @@
+name: Test
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        run: docker build -t immiscan:test .
+      - name: Test
+        run: docker run --rm -v "$PWD/tests:/app/tests:ro" immiscan:test python -m unittest discover -s tests -v

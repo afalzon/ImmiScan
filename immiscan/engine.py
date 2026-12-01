@@ -1,0 +1,237 @@
+import hashlib
+import json
+import logging
+import os
+import queue
+import shutil
+import threading
+import time
+import uuid
+from pathlib import Path
+
+from PIL import Image
+import cv2
+
+from . import imaging
+from .immich import Immich, ImportFailure, prepare_upload
+from .store import Store, metadata
+
+log = logging.getLogger(__name__)
+HANDLED = (OSError, ValueError, ImportFailure, cv2.error, Image.DecompressionBombError)
+
+
+class Engine:
+    def __init__(self, store: Store):
+        self.store = store
+        self.lock = threading.RLock()
+        self.tasks = queue.Queue()
+        self.stop_event = threading.Event()
+        self.thread = None
+        self.observed = {}
+        self.message = ""
+        self.active = ""
+
+    def start(self):
+        self.thread = threading.Thread(target=self.run, name="immiscan-worker", daemon=True)
+        self.thread.start()
+
+    def stop(self):
+        self.stop_event.set()
+        if self.thread:
+            self.thread.join(timeout=25)
+
+    def error(self, table: str, item_id: str, error: Exception):
+        message = str(error)[:1000]
+        log.error("%s %s: %s", table, item_id, message)
+        with self.store.connect() as db:
+            db.execute(f"UPDATE {table} SET status='error', error=? WHERE id=?", (message, item_id))
+        self.message = message
+
+    def ingest(self, source: Path, fingerprint: str | None = None, name: str | None = None) -> str:
+        with self.lock:
+            if fingerprint:
+                with self.store.connect() as db:
+                    old = db.execute("SELECT id FROM scans WHERE fingerprint=?", (fingerprint,)).fetchone()
+                if old:
+                    return old[0]
+            config = self.store.config()
+            scan_id = uuid.uuid4().hex
+            directory = Path(config["originals"])
+            directory.mkdir(parents=True, exist_ok=True)
+            destination = directory / (scan_id + source.suffix.lower())
+            temporary = destination.with_suffix(".partial")
+            before = source.stat()
+            try:
+                with source.open("rb") as src, temporary.open("xb") as dst:
+                    shutil.copyfileobj(src, dst)
+                    dst.flush()
+                    os.fsync(dst.fileno())
+                after = source.stat()
+                if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
+                    raise ValueError("Scan changed during copying; wait until the scanner finishes.")
+                imaging.load_image(temporary)
+                os.replace(temporary, destination)
+                with self.store.connect() as db:
+                    db.execute("INSERT INTO scans(id,fingerprint,name,original,status) VALUES (?,?,?,?, 'inbox')",
+                               (scan_id, fingerprint, name or source.name, str(destination)))
+            except HANDLED:
+                temporary.unlink(missing_ok=True)
+                destination.unlink(missing_ok=True)
+                raise
+            return scan_id
+
+    def watch(self):
+        config = self.store.config()
+        if not config["watch_enabled"]:
+            return
+        inbox = Path(config["inbox"])
+        seen = {}
+        for source in sorted(inbox.iterdir()):
+            if source.is_symlink() or not source.is_file() or source.suffix.lower() not in imaging.EXTENSIONS:
+                continue
+            stat = source.stat()
+            signature = (stat.st_size, stat.st_mtime_ns)
+            seen[str(source)] = signature
+            if not stat.st_size or self.observed.get(str(source)) != signature or time.time() - stat.st_mtime < 5:
+                continue
+            fingerprint = hashlib.sha256(f"{source.resolve()}:{signature}".encode()).hexdigest()
+            try:
+                self.ingest(source, fingerprint)
+            except HANDLED as error:
+                # Remember failed files so an unreadable scan does not retry forever.
+                with self.store.connect() as db:
+                    db.execute("INSERT OR IGNORE INTO scans(id,fingerprint,name,original,status,error) VALUES (?,?,?,?, 'error',?)",
+                               (uuid.uuid4().hex, fingerprint, source.name, "", str(error)[:1000]))
+                self.message = f"{source.name}: {error}"
+                log.error("Inbox scan rejected: %s", self.message)
+        self.observed = seen
+
+    def detect(self, scan_id: str) -> dict:
+        scan = self.store.item("scans", scan_id)
+        if not scan["original"]:
+            raise ValueError("This scan could not be copied. Upload a readable image instead.")
+        image = imaging.load_image(Path(scan["original"]))
+        return {"regions": imaging.detect(image, self.store.config()), "width": image.width, "height": image.height}
+
+    def process(self, scan_id: str, regions=None):
+        with self.lock:
+            scan = self.store.item("scans", scan_id)
+            if scan["status"] not in {"inbox", "error"} or not scan["original"]:
+                raise ValueError("This scan cannot be processed again. Its existing photos are in Cropped & rotated.")
+            with self.store.connect() as db:
+                db.execute("UPDATE scans SET status='processing', error='' WHERE id=?", (scan_id,))
+            try:
+                config = self.store.config()
+                image = imaging.load_image(Path(scan["original"]))
+                regions = imaging.validate_regions(regions) if regions is not None else imaging.detect(image, config)
+                folder = Path(config["cropped"]) / scan_id
+                folder.mkdir(parents=True, exist_ok=True)
+                info = metadata({"date": config["default_date"], "tags": config["default_tags"]})
+                photos = []
+                for index, region in enumerate(regions, start=1):
+                    photo_id = uuid.uuid4().hex
+                    name = f"{Path(scan['name']).stem}_{index:02}.jpg"
+                    path = folder / f"{photo_id}.jpg"
+                    imaging.crop(image, region, config["margin"]).save(path, "JPEG", quality=95, subsampling=0)
+                    photos.append((photo_id, scan_id, name, str(path), json.dumps(info)))
+                with self.store.connect() as db:
+                    db.executemany("INSERT INTO photos(id,scan_id,name,path,metadata,status) VALUES (?,?,?,?,?,'review')", photos)
+                    db.execute("UPDATE scans SET status='processed' WHERE id=?", (scan_id,))
+                self.message = f"Created {len(photos)} photo(s) from {scan['name']}."
+            except HANDLED as error:
+                self.error("scans", scan_id, error)
+                raise
+
+    def update_photo(self, photo_id: str, data: dict):
+        info = metadata(data)
+        with self.lock:
+            photo = self.store.item("photos", photo_id)
+            if photo["status"] == "imported" or photo["asset_id"]:
+                raise ValueError("This photo is already uploaded. Retry failed tags or edit it in Immich.")
+            with self.store.connect() as db:
+                db.execute("UPDATE photos SET metadata=?, status='review', error='' WHERE id=?", (json.dumps(info), photo_id))
+
+    def rotate_photo(self, photo_id: str):
+        with self.lock:
+            photo = self.store.item("photos", photo_id)
+            if photo["status"] == "imported" or photo["asset_id"]:
+                raise ValueError("This photo is already uploaded. Rotate it in Immich.")
+            path = Path(photo["path"])
+            temp = path.with_suffix(".tmp.jpg")
+            imaging.load_image(path).rotate(-90, expand=True).save(temp, "JPEG", quality=95, subsampling=0)
+            os.replace(temp, path)
+
+    def import_photo(self, photo_id: str):
+        with self.lock:
+            photo = self.store.item("photos", photo_id)
+            if photo["status"] == "imported":
+                return
+            with self.store.connect() as db:
+                db.execute("UPDATE photos SET status='importing', error='' WHERE id=?", (photo_id,))
+            client = None
+            try:
+                client = Immich(self.store.config())
+                info = json.loads(photo["metadata"])
+                asset_id = photo["asset_id"]
+                if not asset_id:
+                    source = Path(photo["path"])
+                    target = source.with_suffix(".upload.jpg")
+                    prepare_upload(source, target, info)
+                    asset_id = client.upload(target, photo_id, info["date"], photo["name"])
+                    with self.store.connect() as db:
+                        db.execute("UPDATE photos SET asset_id=? WHERE id=?", (asset_id, photo_id))
+                tags = ["scanned", "new", *info["tags"]]
+                if info["approximate"]:
+                    tags.append("date-approximate")
+                client.tag(asset_id, list(dict.fromkeys(tags)))
+                with self.store.connect() as db:
+                    db.execute("UPDATE photos SET status='imported', error='' WHERE id=?", (photo_id,))
+                Path(photo["path"]).with_suffix(".upload.jpg").unlink(missing_ok=True)
+                self.message = f"Imported {photo['name']}."
+            except HANDLED as error:
+                self.error("photos", photo_id, error)
+                raise
+            finally:
+                if client:
+                    client.close()
+
+    def tick(self):
+        with self.lock:
+            self.watch()
+            try:
+                task, item_id, options = self.tasks.get_nowait()
+            except queue.Empty:
+                config = self.store.config()
+                task = None
+                if config["mode"] != "manual":
+                    with self.store.connect() as db:
+                        scan = db.execute("SELECT id FROM scans WHERE status='inbox' ORDER BY created, rowid LIMIT 1").fetchone()
+                        photo = db.execute("SELECT id FROM photos WHERE status='review' ORDER BY created, rowid LIMIT 1").fetchone()
+                    if scan:
+                        task, item_id, options = "process", scan[0], None
+                    elif config["mode"] == "automatic" and photo:
+                        task, item_id, options = "import", photo[0], None
+                if not task:
+                    return
+            self.active = f"{task}: {item_id}"
+            try:
+                if task == "process":
+                    self.process(item_id, options)
+                elif task == "import":
+                    self.import_photo(item_id)
+            finally:
+                self.active = ""
+
+    def run(self):
+        while not self.stop_event.is_set():
+            try:
+                self.tick()
+            except HANDLED as error:
+                self.message = str(error)[:1000]
+                log.error("Worker: %s", self.message)
+            except Exception:
+                # Unexpected worker failures are visible and halt automation.
+                log.exception("Worker stopped unexpectedly")
+                self.message = "Worker stopped unexpectedly. Restart ImmiScan and check container logs."
+                return
+            self.stop_event.wait(2)
