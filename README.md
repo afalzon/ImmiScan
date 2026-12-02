@@ -27,13 +27,21 @@ waiting scans and photos. It does not retry failed items indefinitely.
   outlines. Adjust the centre, dimensions and deskew angle numerically.
 - **Cropped & rotated** — review the results, preview and apply rotations
   using 90°, 45°, or 1° buttons or enter an angle in 0.1° increments, enter dates and
-  tags, save with Enter, or import. Use **Return to Step 1** to remove a
+  tags, save with Enter, or import. Use **Crop photo** to trim the current
+  photo in place; its review details stay intact, but trimmed edges cannot be
+  recovered there. Use **Return to Step 1** to remove a
   selected unimported photo from this queue and re-crop its original scan.
   Other photos from that scan remain unchanged. The returned crop and its
   saved details are retained on disk, but its details are not transferred to
   new crops. Returned scans wait for manual re-cropping in every mode; draw
   only the regions you want to replace to avoid duplicates. Uploaded or
   partially uploaded photos cannot be returned. The queue survives restarts.
+  **Reset current photos** returns all eligible unimported photos to their
+  original scans for manual re-cropping, retaining their old files and details
+  on disk. Imported and partially uploaded photos remain unchanged; avoid
+  drawing them again when re-cropping shared scans. Photos whose originals
+  are unavailable are skipped and reported. Wait for queued work to finish
+  before resetting.
 - **Imported** — local history, retained cropped photos and review details.
 - **Settings** (gear in the header) — processing mode, backing colour/tolerance, per-photo
   margin, minimum area, directories, defaults and Immich connection.

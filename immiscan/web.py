@@ -141,10 +141,11 @@ def create_app(root: Path, input_root: Path, password: str) -> Flask:
         regions = data.get("regions")
         if regions is not None:
             regions = imaging.validate_regions(regions)
-        scan = store.item("scans", scan_id)
-        if scan["status"] not in {"inbox", "error", "recrop"} or not scan["original"]:
-            raise ValueError("This scan is not available for processing.")
-        engine.tasks.put(("process", scan_id, regions))
+        with engine.lock:
+            scan = store.item("scans", scan_id)
+            if scan["status"] not in {"inbox", "error", "recrop"} or not scan["original"]:
+                raise ValueError("This scan is not available for processing.")
+            engine.tasks.put(("process", scan_id, regions))
         return jsonify(message="Processing queued.")
 
     @app.post("/api/photos/<photo_id>/save")
@@ -158,6 +159,15 @@ def create_app(root: Path, input_root: Path, password: str) -> Flask:
         engine.rotate_photo(photo_id, data.get("degrees", 90))
         return jsonify(message="Rotation applied.")
 
+    @app.post("/api/photos/<photo_id>/crop")
+    def crop_photo(photo_id):
+        engine.crop_photo(photo_id, body().get("region"))
+        return jsonify(message="Crop applied.")
+
+    @app.post("/api/photos/reset")
+    def reset_photos():
+        return jsonify(engine.reset_photos())
+
     @app.post("/api/photos/<photo_id>/return")
     def return_photo(photo_id):
         scan_id = engine.return_photo(photo_id)
@@ -165,19 +175,21 @@ def create_app(root: Path, input_root: Path, password: str) -> Flask:
 
     @app.post("/api/photos/<photo_id>/import")
     def import_photo(photo_id):
-        photo = store.item("photos", photo_id)
-        if photo["status"] not in {"review", "error"}:
-            raise ValueError("This photo is not available for import.")
-        engine.tasks.put(("import", photo_id, None))
+        with engine.lock:
+            photo = store.item("photos", photo_id)
+            if photo["status"] not in {"review", "error"}:
+                raise ValueError("This photo is not available for import.")
+            engine.tasks.put(("import", photo_id, None))
         return jsonify(message="Import queued.")
 
     @app.post("/api/import")
     def import_all():
-        photos = [p for p in store.rows("photos") if p["status"] in {"review", "error"}]
-        if not photos:
-            raise ValueError("There are no reviewed photos to import.")
-        for photo in photos:
-            engine.tasks.put(("import", photo["id"], None))
+        with engine.lock:
+            photos = [p for p in store.rows("photos") if p["status"] in {"review", "error"}]
+            if not photos:
+                raise ValueError("There are no reviewed photos to import.")
+            for photo in photos:
+                engine.tasks.put(("import", photo["id"], None))
         return jsonify(message=f"Queued {len(photos)} photo(s).")
 
     return app

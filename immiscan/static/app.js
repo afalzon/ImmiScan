@@ -1,6 +1,7 @@
 const $ = id => document.getElementById(id);
 let tab = 'scans', selected = null, state = {scans: [], photos: []}, regions = [], regionIndex = -1;
 let scanImage = null, dragStart = null, loading = false, settingsLoaded = false, lastMessage = '';
+let photoCropping = false;
 const modeNames = {manual: 'Manual', semi: 'Semi automatic', automatic: 'Fully automatic'};
 
 async function api(path, body) {
@@ -52,7 +53,9 @@ function sidebar() {
   $('empty').textContent = tab === 'scans' ? 'Upload scans or add them to the watched folder.' : 'No photos here yet.';
   $('uploadLabel').hidden = tab !== 'scans';
   $('importAll').hidden = tab !== 'photos';
-  $('importAll').disabled = !items().some(p => ['review', 'error'].includes(p.status));
+  $('importAll').disabled = photoCropping || !items().some(p => ['review', 'error'].includes(p.status));
+  $('resetPhotos').hidden = tab !== 'photos';
+  $('resetPhotos').disabled = photoCropping || !items().some(p => ['review', 'error'].includes(p.status) && !p.asset_id);
 }
 function lockReview() {
   const item = current();
@@ -61,6 +64,8 @@ function lockReview() {
   for (const id of ['date', 'tags', 'approximate', 'fineAngle', 'fineLeft', 'fineRight',
     'rotateLeft45', 'rotateLeft90', 'rotateRight45', 'rotateRight90']) $(id).disabled = locked;
   $('save').disabled = locked || pendingRotation;
+  $('cropPhoto').disabled = locked || pendingRotation;
+  $('applyPhotoCrop').disabled = locked || !photoCropping || !scanImage || regions.length !== 1;
   $('applyFine').disabled = locked || !$('fineAngle').validity.valid || $('fineAngle').value === '' || Number($('fineAngle').value) === 0;
   $('resetFine').disabled = locked || !pendingRotation;
   $('importOne').disabled = !item || item.status === 'importing' || state.mode === 'automatic' || pendingRotation;
@@ -82,7 +87,8 @@ async function refresh() {
   }
 }
 function choose(id) {
-  selected = id; regions = []; regionIndex = -1; scanImage = null;
+  selected = id; regions = []; regionIndex = -1; scanImage = null; dragStart = null; photoCropping = false;
+  $('canvas').setAttribute('aria-label', 'Scan crop editor');
   $('fineAngle').value = '0'; $('photo').style.transform = '';
   sidebar(); drawRegions();
   const item = current();
@@ -93,6 +99,7 @@ function choose(id) {
   $('scanTools').hidden = !item || tab !== 'scans';
   $('recropHint').hidden = !item || tab !== 'scans' || item.status !== 'recrop';
   $('review').hidden = !item || tab !== 'photos';
+  $('photoCropTools').hidden = true;
   $('importedInfo').hidden = !item || tab !== 'imported';
   if (!item) return;
   if (tab === 'scans') {
@@ -120,7 +127,7 @@ function choose(id) {
   lockReview();
 }
 function switchTab(next) {
-  tab = next; selected = null;
+  tab = next; selected = null; photoCropping = false; scanImage = null; dragStart = null;
   for (const element of document.querySelectorAll('[data-tab]')) {
     const active = element.dataset.tab === next;
     element.classList.toggle('selected', active);
@@ -139,7 +146,7 @@ function paint(preview = null) {
   ctx.clearRect(0, 0, canvas.width, canvas.height);
   if (!scanImage) return;
   ctx.drawImage(scanImage, 0, 0);
-  const toDraw = preview ? [...regions, preview] : regions;
+  const toDraw = preview ? (photoCropping ? [preview] : [...regions, preview]) : regions;
   toDraw.forEach((region, index) => {
     ctx.save();
     ctx.translate(region.x * canvas.width, region.y * canvas.height);
@@ -184,8 +191,12 @@ $('canvas').addEventListener('pointermove', event => {
 $('canvas').addEventListener('pointerup', event => {
   if (!dragStart) return;
   const region = rectangle(dragStart, point(event)); dragStart = null;
-  if (region.w >= .005 && region.h >= .005) { regions.push(region); regionIndex = regions.length - 1; }
-  drawRegions(); paint();
+  if (region.w >= .005 && region.h >= .005) {
+    if (photoCropping) regions = [region];
+    else regions.push(region);
+    regionIndex = regions.length - 1;
+  }
+  drawRegions(); paint(); lockReview();
 });
 $('canvas').addEventListener('pointercancel', () => { dragStart = null; paint(); });
 for (const [field, key] of [['rx','x'], ['ry','y'], ['rw','w'], ['rh','h'], ['ra','angle']]) {
@@ -236,6 +247,50 @@ $('returnPhoto').addEventListener('click', () => action(async () => {
   await refresh();
   switchTab('scans');
   choose(result.scan_id);
+  notice(result.message);
+}));
+$('resetPhotos').addEventListener('click', () => action(async () => {
+  if (!confirm('Return all unimported current photos to Step 1 for re-cropping? Their review details will not transfer to new crops. Original scans and imported or partially uploaded photos are kept. Re-cropping scans that contain protected photos can create duplicates.')) return;
+  const result = await api('/photos/reset', {});
+  await refresh();
+  if (result.returned) switchTab('scans');
+  notice(result.message);
+}));
+$('cropPhoto').addEventListener('click', () => {
+  if (loading || $('cropPhoto').disabled) return;
+  const id = selected, image = new Image();
+  photoCropping = true; scanImage = null; regions = []; regionIndex = -1;
+  $('photo').hidden = true; $('canvas').hidden = false; $('review').hidden = true;
+  $('photoCropTools').hidden = false; $('canvas').setAttribute('aria-label', 'Photo crop editor');
+  paint(); sidebar(); lockReview();
+  image.onload = () => {
+    if (selected !== id || tab !== 'photos' || !photoCropping) return;
+    scanImage = image;
+    $('canvas').width = image.naturalWidth; $('canvas').height = image.naturalHeight;
+    paint(); lockReview();
+  };
+  image.onerror = () => {
+    if (selected === id && tab === 'photos' && photoCropping) notice('Cannot load the photo for cropping.');
+  };
+  image.src = '/api/image/photos/' + id + '?v=' + Date.now();
+});
+function finishPhotoCrop() {
+  photoCropping = false; scanImage = null; regions = []; regionIndex = -1; dragStart = null;
+  $('canvas').hidden = true; $('photo').hidden = false; $('review').hidden = false;
+  $('photoCropTools').hidden = true; $('canvas').setAttribute('aria-label', 'Scan crop editor');
+  sidebar(); lockReview();
+}
+$('cancelPhotoCrop').addEventListener('click', finishPhotoCrop);
+$('applyPhotoCrop').addEventListener('click', () => action(async () => {
+  if ($('applyPhotoCrop').disabled) return;
+  const id = selected;
+  $('cancelPhotoCrop').disabled = true;
+  let result;
+  try { result = await api('/photos/' + id + '/crop', {region: regions[0]}); }
+  finally { $('cancelPhotoCrop').disabled = false; }
+  if (selected !== id || tab !== 'photos' || !photoCropping) return;
+  finishPhotoCrop();
+  $('photo').src = '/api/image/photos/' + id + '?v=' + Date.now();
   notice(result.message);
 }));
 function previewFineRotation() {

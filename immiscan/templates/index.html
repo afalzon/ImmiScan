@@ -35,6 +35,7 @@
         <div class="toolbar">
           <label class="button secondary" id="uploadLabel">Upload scan<input id="upload" type="file" accept=".jpg,.jpeg,.png,.tif,.tiff,.bmp" hidden multiple></label>
           <button id="importAll" hidden>Import queue</button>
+          <button id="resetPhotos" class="secondary" hidden>Reset current photos</button>
         </div>
         <div id="items" class="items"></div>
         <p id="empty" class="muted">No scans yet. Upload a scan or add one to your watched folder.</p>
@@ -68,6 +69,14 @@
           </div>
           <button id="process" class="primary">Create cropped photos</button>
         </div>
+        <div id="photoCropTools" class="card" hidden>
+          <h2>Crop current photo</h2>
+          <p>Drag a rectangle around the part to keep. Drag again to change it. Applying replaces the current photo and cannot be undone here; use Return to Step 1 to recover edges from the original scan.</p>
+          <div class="toolbar">
+            <button type="button" id="applyPhotoCrop">Apply crop</button>
+            <button type="button" id="cancelPhotoCrop" class="secondary">Cancel</button>
+          </div>
+        </div>
         <form id="review" class="card" hidden>
           <h2>Review photo</h2>
           <div class="grid">
@@ -95,6 +104,7 @@
             <button id="save" type="submit">Save &amp; next</button>
             <button id="importOne" type="button">Save &amp; import</button>
             <button id="skip" type="button" class="secondary">Next</button>
+            <button id="cropPhoto" type="button" class="secondary">Crop photo</button>
             <button id="returnPhoto" type="button" class="secondary">Return to Step 1</button>
           </div>
           <p class="muted">Tab between fields. Enter saves and advances. Partial uploads are locked; retry their import to finish tagging.</p>

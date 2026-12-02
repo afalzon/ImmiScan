@@ -169,6 +169,60 @@ class Engine:
             rotated.save(temp, "JPEG", quality=95, subsampling=0)
             os.replace(temp, path)
 
+    def crop_photo(self, photo_id: str, region: object):
+        region = imaging.validate_regions([region])[0]
+        if (region["angle"] != 0 or region["x"] - region["w"] / 2 < -1e-9
+                or region["x"] + region["w"] / 2 > 1 + 1e-9
+                or region["y"] - region["h"] / 2 < -1e-9
+                or region["y"] + region["h"] / 2 > 1 + 1e-9):
+            raise ValueError("The crop must fit inside the current photo.")
+        with self.lock:
+            photo = self.store.item("photos", photo_id)
+            if photo["status"] not in {"review", "error"} or photo["asset_id"]:
+                raise ValueError("This photo is already uploaded. Crop it in Immich.")
+            path = Path(photo["path"])
+            temp = path.with_suffix(".tmp.jpg")
+            try:
+                cropped = imaging.crop(imaging.load_image(path), region, 0)
+                cropped.save(temp, "JPEG", quality=95, subsampling=0)
+                os.replace(temp, path)
+            finally:
+                temp.unlink(missing_ok=True)
+
+    def reset_photos(self) -> dict:
+        with self.lock:
+            if not self.tasks.empty():
+                raise ValueError("Wait for queued processing and imports to finish before resetting.")
+            with self.store.connect() as db:
+                rows = db.execute("""
+                    SELECT photos.id, photos.name, photos.scan_id, scans.original
+                    FROM photos JOIN scans ON scans.id = photos.scan_id
+                    WHERE photos.status IN ('review', 'error')
+                      AND (photos.asset_id IS NULL OR photos.asset_id = '')
+                """).fetchall()
+                protected = db.execute("""
+                    SELECT COUNT(*) FROM photos
+                    WHERE status NOT IN ('imported', 'returned')
+                      AND (status NOT IN ('review', 'error') OR (asset_id IS NOT NULL AND asset_id != ''))
+                """).fetchone()[0]
+                eligible, missing = [], []
+                for row in rows:
+                    if row["original"] and Path(row["original"]).is_file():
+                        eligible.append(row)
+                    else:
+                        missing.append(row["name"])
+                db.executemany("UPDATE photos SET status='returned', error='' WHERE id=?",
+                               [(row["id"],) for row in eligible])
+                db.executemany("UPDATE scans SET status='recrop', error='' WHERE id=?",
+                               [(scan_id,) for scan_id in {row["scan_id"] for row in eligible}])
+            count = len(eligible)
+            self.message = f"Returned {count} photo(s) to Step 1 for re-cropping."
+            if missing:
+                self.message += f" Skipped {len(missing)} without an available original: {', '.join(missing)}."
+            if protected:
+                self.message += f" Kept {protected} importing or partially uploaded photo(s)."
+            return {"message": self.message, "returned": count, "missing": missing, "protected": protected}
+
     def return_photo(self, photo_id: str) -> str:
         with self.lock:
             photo = self.store.item("photos", photo_id)

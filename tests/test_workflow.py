@@ -359,6 +359,79 @@ class WebTests(Fixture):
         self.assertEqual(self.store.item("scans", scan_id)["status"], "processed")
         self.assertEqual(len([p for p in self.store.rows("photos") if p["status"] == "review"]), 2)
 
+    def test_crop_photo_preserves_review_and_other_images(self):
+        engine = self.app.extensions["engine"]
+        scan_id = engine.ingest(self.source())
+        engine.process(scan_id)
+        first, second = self.store.rows("photos")
+        engine.update_photo(first["id"], {"date": "1975", "tags": "family"})
+        first_path = Path(self.store.item("photos", first["id"])["path"])
+        second_path = Path(self.store.item("photos", second["id"])["path"])
+        original_path = Path(self.store.item("scans", scan_id)["original"])
+        original_size = imaging.load_image(first_path).size
+        sibling_bytes, original_bytes = second_path.read_bytes(), original_path.read_bytes()
+        url = f"/api/photos/{first['id']}/crop"
+        result = self.client.post(url, json={"region": {"x": .5, "y": .5, "w": .5, "h": .5, "angle": 0}}, headers=self.headers)
+        self.assertEqual(result.status_code, 200)
+        size = imaging.load_image(first_path).size
+        self.assertAlmostEqual(size[0], original_size[0] / 2, delta=1)
+        self.assertAlmostEqual(size[1], original_size[1] / 2, delta=1)
+        self.assertEqual(json.loads(self.store.item("photos", first["id"])["metadata"])["tags"], ["family"])
+        self.assertEqual(json.loads(self.store.item("photos", first["id"])["metadata"])["date"], "1975")
+        self.assertEqual(second_path.read_bytes(), sibling_bytes)
+        self.assertEqual(original_path.read_bytes(), original_bytes)
+
+        cropped_bytes = first_path.read_bytes()
+        for region in (None, {"x": .1, "y": .5, "w": .5, "h": .5, "angle": 0},
+                       {"x": .5, "y": .5, "w": .5, "h": .5, "angle": 10},
+                       {"x": .5, "y": .5, "w": .005, "h": .005, "angle": 0}):
+            with self.subTest(region=region):
+                result = self.client.post(url, json={"region": region}, headers=self.headers)
+                self.assertEqual(result.status_code, 400)
+                self.assertEqual(first_path.read_bytes(), cropped_bytes)
+        with self.store.connect() as db:
+            db.execute("UPDATE photos SET status='error', asset_id='uploaded' WHERE id=?", (first["id"],))
+        result = self.client.post(url, json={"region": {"x": .5, "y": .5, "w": .5, "h": .5, "angle": 0}}, headers=self.headers)
+        self.assertEqual(result.status_code, 400)
+        self.assertEqual(first_path.read_bytes(), cropped_bytes)
+
+    def test_reset_photos_preserves_protected_and_reports_missing_originals(self):
+        engine = self.app.extensions["engine"]
+        scan_ids = []
+        for _ in range(3):
+            scan_id = engine.ingest(self.source())
+            engine.process(scan_id)
+            scan_ids.append(scan_id)
+        photos = self.store.rows("photos")
+        original = Path(self.store.item("scans", scan_ids[0])["original"])
+        first_path = Path(self.store.item("photos", photos[0]["id"])["path"])
+        original_bytes, first_bytes = original.read_bytes(), first_path.read_bytes()
+        with self.store.connect() as db:
+            db.execute("UPDATE photos SET status='error', asset_id='partial' WHERE id=?", (photos[2]["id"],))
+            db.execute("UPDATE photos SET status='imported', asset_id='done' WHERE id=?", (photos[3]["id"],))
+        Path(self.store.item("scans", scan_ids[2])["original"]).unlink()
+        url = "/api/photos/reset"
+        engine.tasks.put(("import", photos[0]["id"], None))
+        result = self.client.post(url, json={}, headers=self.headers)
+        self.assertEqual(result.status_code, 400)
+        self.assertEqual(self.store.item("photos", photos[0]["id"])["status"], "review")
+        engine.tasks.get_nowait()
+
+        result = self.client.post(url, json={}, headers=self.headers)
+        self.assertEqual(result.status_code, 200)
+        self.assertEqual(result.json["returned"], 2)
+        self.assertEqual(result.json["protected"], 1)
+        self.assertEqual(len(result.json["missing"]), 2)
+        self.assertEqual([self.store.item("photos", p["id"])["status"] for p in photos],
+                         ["returned", "returned", "error", "imported", "review", "review"])
+        self.assertEqual([self.store.item("scans", scan_id)["status"] for scan_id in scan_ids],
+                         ["recrop", "processed", "processed"])
+        self.assertEqual(original.read_bytes(), original_bytes)
+        self.assertEqual(first_path.read_bytes(), first_bytes)
+        self.store.save_config({"mode": "semi", "watch_enabled": False})
+        engine.tick()
+        self.assertEqual(self.store.item("scans", scan_ids[0])["status"], "recrop")
+
     def test_fine_rotation_validates_and_preserves_photo_state(self):
         engine = self.app.extensions["engine"]
         scan_id = engine.ingest(self.source())
