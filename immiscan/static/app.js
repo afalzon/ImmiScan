@@ -217,9 +217,13 @@ function paint(preview = null) {
 window.addEventListener('resize', () => { if (scanImage) paint(); });
 function drawRegions() {
   const list = $('regions'); list.replaceChildren();
-  regions.forEach((region, index) => list.append(button('Photo ' + (index + 1), () => {
-    regionIndex = index; drawRegions(); paint();
-  }, index === regionIndex ? 'selected' : '')));
+  regions.forEach((region, index) => {
+    const element = button('Photo ' + (index + 1), () => {
+      regionIndex = index; drawRegions(); paint();
+    }, index === regionIndex ? 'selected' : '');
+    element.setAttribute('aria-pressed', index === regionIndex ? 'true' : 'false');
+    list.append(element);
+  });
   $('regionEditor').hidden = regionIndex < 0;
   $('process').disabled = !regions.length;
   if (regionIndex >= 0) {
