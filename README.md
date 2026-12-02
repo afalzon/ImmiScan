@@ -36,11 +36,10 @@ automatic mode can also import waiting photos.
   Select a numbered photo to see its crop, margin and deskew in the preview
   beside the scan.
   **Ignore scan** hides a selected entry without deleting its original or
-  photos. **Refresh Step 1** reconciles the queue with the current watched
-  folder, hiding unmatched entries (including browser uploads) and identical
-  duplicate entries with the same name and content. Ignored scans still in the folder can reappear on
-  refresh. Completed scans stay completed; original files and photo history
-  are retained. Wait for queued work and file transfers to finish first.
+  photos. **Refresh Step 1** checks the watched folder for completed scans.
+  Existing queued scans and browser uploads are kept, even after their source
+  files have been removed from the scanner folder. Wait for queued work and
+  file transfers to finish first.
 - **Cropped & rotated** — review the results, preview and apply rotations
   using 90°, 45°, or 1° buttons or enter an angle in 0.1° increments, enter dates,
   tags and a description, save with Enter, or import. Set a default description
@@ -195,20 +194,34 @@ existing asset; it does not overwrite its existing date or metadata.
 
 ## Files, persistence and limits
 
-- `/input` is a read-only mount for the scanner inbox. Only files directly
+- `/input` is a read-write mount for the scanner inbox. Only files directly
   inside the configured inbox are watched, not recursive subfolders.
   A file must have an unchanged size/mtime across polls and be at least
   five seconds old. Prefer scanner software that writes a temporary name
-  and atomically renames it when complete.
-- ImmiScan copies scans to `/data/originals`; it never deletes or changes
-  inbox originals. A persistent source fingerprint prevents repeated
-  imports of an unchanged file. Replacing/modifying it is a new scan.
+  without an image extension and atomically renames it when complete; a
+  transfer that pauses longer than five seconds can otherwise appear complete.
+- Once a scan is copied, validated and recorded in `/data/originals`, ImmiScan
+  verifies the saved copy and removes the scanner-folder file to free its name.
+  The container user needs write/delete permission on the scanner folder;
+  errors are shown in the interface and logs. A changed file is kept as a
+  `recovered-...` file rather than deleted. Recreate the container after
+  changing the mount from read-only.
+- In **Settings → Data cleanup**, choose never, imported originals only,
+  imported originals and crops, or all originals and crops. The default is
+  imported originals and crops after 15 days. Imported files are timed from
+  successful import; existing imports without a recorded import time start
+  their countdown when upgrading. An original shared by multiple photos is
+  kept until all active photos qualify. The all-files option also permanently
+  deletes unimported or failed work after the configured days from creation.
+  Removed files cannot be previewed, imported or re-cropped; imported history
+  remains. Cleanup runs at startup and roughly hourly, and is skipped while
+  work is queued. It deletes local files only, not Immich assets.
 - `/data/cropped` contains generated JPEGs. Review data, history, settings
   and the API key live in `/data/immiscan.sqlite3`.
 - The web UI can choose an inbox **inside `/input`** and non-overlapping
   output folders **inside `/data`**. Host paths/mounts must be changed in
   Compose. Changing output folders affects new files, not existing ones.
-- Back up **all of `/data`**, the scanner originals and your Immich database
+- Back up **all of `/data`** and your Immich database
   and library. Keep the database private: its saved API key is plaintext,
   protected by filesystem permissions, not encrypted. API responses never
   return the saved key; a blank key field keeps it unless explicitly cleared.

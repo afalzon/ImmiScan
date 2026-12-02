@@ -93,6 +93,106 @@ class ImageTests(Fixture):
 
 
 class ModeTests(Fixture):
+    def test_imported_cleanup_waits_for_each_photo_and_preserves_history(self):
+        scan_id = self.engine.ingest(self.source())
+        self.engine.process(scan_id)
+        first, second = self.store.rows("photos")
+        original = Path(self.store.item("scans", scan_id)["original"])
+        first_path = Path(self.store.item("photos", first["id"])["path"])
+        second_path = Path(self.store.item("photos", second["id"])["path"])
+        with self.store.connect() as db:
+            db.execute("UPDATE scans SET created=datetime('now','-30 days') WHERE id=?", (scan_id,))
+            db.execute("UPDATE photos SET status='imported', imported_at=datetime('now','-16 days') WHERE id=?", (first["id"],))
+            db.execute("UPDATE photos SET created=datetime('now','-30 days') WHERE id=?", (second["id"],))
+        self.engine.cleanup_data()
+        self.assertFalse(first_path.exists())
+        self.assertTrue(second_path.exists())
+        self.assertTrue(original.exists())
+        self.assertFalse(next(p for p in self.store.rows("photos") if p["id"] == first["id"])["file_available"])
+        with self.store.connect() as db:
+            db.execute("UPDATE photos SET status='imported', imported_at=datetime('now','-14 days') WHERE id=?", (second["id"],))
+        self.engine.cleanup_data()
+        self.assertTrue(original.exists())
+        self.assertTrue(second_path.exists())
+        with self.store.connect() as db:
+            db.execute("UPDATE photos SET imported_at=datetime('now','-16 days') WHERE id=?", (second["id"],))
+        self.engine.cleanup_data()
+        self.assertFalse(original.exists())
+        self.assertFalse(second_path.exists())
+        self.assertEqual([p["status"] for p in self.store.rows("photos")], ["imported", "imported"])
+
+    def test_cleanup_modes_and_unimported_age(self):
+        scan_id = self.engine.ingest(self.source())
+        self.engine.process(scan_id)
+        photo = self.store.rows("photos")[0]
+        original = Path(self.store.item("scans", scan_id)["original"])
+        crop = Path(self.store.item("photos", photo["id"])["path"])
+        with self.store.connect() as db:
+            db.execute("UPDATE scans SET created=datetime('now','-16 days')")
+            db.execute("UPDATE photos SET created=datetime('now','-16 days'), status='imported', imported_at=datetime('now','-16 days')")
+        self.store.save_config({"retention_mode": "off"})
+        self.engine.cleanup_data()
+        self.assertTrue(original.exists())
+        self.store.save_config({"retention_mode": "imported_originals"})
+        self.engine.cleanup_data()
+        self.assertFalse(original.exists())
+        self.assertTrue(crop.exists())
+
+        other_id = self.engine.ingest(self.source())
+        other = Path(self.store.item("scans", other_id)["original"])
+        with self.store.connect() as db:
+            db.execute("UPDATE scans SET created=datetime('now','-16 days') WHERE id=?", (other_id,))
+        self.store.save_config({"retention_mode": "all"})
+        self.engine.tasks.put(("process", other_id, None))
+        self.engine.cleanup_data()
+        self.assertTrue(other.exists())
+        self.engine.tasks.get_nowait()
+        self.engine.cleanup_data()
+        self.assertFalse(other.exists())
+        self.assertEqual(self.store.item("scans", other_id)["status"], "expired")
+        self.assertFalse(crop.exists())
+
+    def test_all_cleanup_expires_only_old_unimported_work(self):
+        scan_id = self.engine.ingest(self.source())
+        self.engine.process(scan_id)
+        first, second = self.store.rows("photos")
+        original = Path(self.store.item("scans", scan_id)["original"])
+        first_path = Path(self.store.item("photos", first["id"])["path"])
+        second_path = Path(self.store.item("photos", second["id"])["path"])
+        with self.store.connect() as db:
+            db.execute("UPDATE scans SET created=datetime('now','-16 days') WHERE id=?", (scan_id,))
+            db.execute("UPDATE photos SET created=datetime('now','-16 days') WHERE id=?", (first["id"],))
+            db.execute("UPDATE photos SET created=datetime('now','-14 days') WHERE id=?", (second["id"],))
+        self.store.save_config({"retention_mode": "all"})
+        self.engine.cleanup_data()
+        self.assertFalse(first_path.exists())
+        self.assertTrue(second_path.exists())
+        self.assertTrue(original.exists())
+        self.assertEqual(self.store.item("photos", first["id"])["status"], "expired")
+        with self.store.connect() as db:
+            db.execute("UPDATE photos SET created=datetime('now','-16 days') WHERE id=?", (second["id"],))
+        self.engine.cleanup_data()
+        self.assertFalse(second_path.exists())
+        self.assertFalse(original.exists())
+
+    def test_existing_imports_start_retention_on_upgrade(self):
+        scan_id = self.engine.ingest(self.source())
+        self.engine.process(scan_id)
+        photo = self.store.rows("photos")[0]
+        with self.store.connect() as db:
+            db.execute("UPDATE photos SET status='imported' WHERE id=?", (photo["id"],))
+            db.execute("ALTER TABLE photos DROP COLUMN imported_at")
+        upgraded = Store(self.store.root, self.inbox)
+        self.assertIsNotNone(upgraded.item("photos", photo["id"])["imported_at"])
+        Engine(upgraded).cleanup_data()
+        self.assertTrue(Path(upgraded.item("photos", photo["id"])["path"]).is_file())
+
+    def test_cleanup_settings_validation(self):
+        for data in ({"retention_mode": "unknown"}, {"retention_days": 0},
+                     {"retention_days": 1.5}, {"retention_days": True}):
+            with self.subTest(data=data), self.assertRaises(ValueError):
+                self.store.save_config(data)
+
     def test_blank_filter_legacy_settings_and_validation(self):
         config = self.store.config()
         del config["blank_filter_enabled"]
@@ -245,13 +345,82 @@ class ModeTests(Fixture):
         self.assertEqual(len(scans), 1)
         self.assertEqual(scans[0]["status"], "inbox")
         self.assertEqual(self.store.rows("photos"), [])
-        self.assertEqual(source.read_bytes(), original)
+        self.assertFalse(source.exists())
+        self.assertEqual(Path(self.store.item("scans", scans[0]["id"])["original"]).read_bytes(), original)
         restarted = Engine(Store(self.store.root, self.inbox))
         restarted.tick()
         restarted.tick()
         self.assertEqual(len(self.store.rows("scans")), 1)
 
-    def test_refresh_reconciles_duplicate_returned_scans_without_losing_photos(self):
+    def test_scanner_can_reuse_filename_and_refresh_keeps_copied_scans(self):
+        source = self.source()
+        self.engine.tick()
+        self.engine.tick()
+        self.assertFalse(source.exists())
+        self.source()
+        self.engine.tick()
+        self.engine.tick()
+        self.assertFalse(source.exists())
+        self.assertEqual(len(self.store.rows("scans")), 2)
+        self.engine.refresh_scans()
+        self.assertEqual([s["status"] for s in self.store.rows("scans")], ["inbox", "inbox"])
+
+    def test_refresh_accepts_a_new_identical_scan_at_the_same_filename(self):
+        source = self.source()
+        self.engine.tick()
+        self.engine.tick()
+        self.assertFalse(source.exists())
+        self.source()
+        self.assertEqual(self.engine.refresh_scans()["added"], 1)
+        self.assertEqual(len(self.store.rows("scans")), 2)
+        self.assertFalse(source.exists())
+
+    def test_failed_or_replaced_input_is_not_deleted(self):
+        source = self.source()
+        self.engine.tick()
+        with patch("immiscan.engine.imaging.load_image", side_effect=ValueError("Invalid image")):
+            self.engine.tick()
+        self.assertTrue(source.exists())
+        self.assertEqual(self.store.rows("scans")[0]["status"], "error")
+
+    def test_cleanup_failure_retains_saved_original_and_retries(self):
+        source = self.source()
+        self.engine.tick()
+        with patch("pathlib.Path.rename", side_effect=PermissionError("permission denied")):
+            self.engine.tick()
+        scans = self.store.rows("scans")
+        self.assertEqual(len(scans), 1)
+        self.assertTrue(source.exists())
+        self.assertTrue(Path(self.store.item("scans", scans[0]["id"])["original"]).is_file())
+        self.assertIn("permission denied", self.engine.message)
+        self.engine.tick()
+        self.assertFalse(source.exists())
+        self.assertEqual(len(self.store.rows("scans")), 1)
+
+    def test_replaced_scanner_file_is_preserved_and_pending_cleanup_survives_restart(self):
+        source = self.source()
+        scan_id = self.engine.ingest(source)
+        expected = source.stat()
+        source.unlink()
+        Image.new("RGB", (20, 20), "blue").save(source)
+        with self.assertRaisesRegex(ValueError, "kept it as"):
+            self.engine.clear_inbox_copy(source, scan_id, expected)
+        recovered = list(self.inbox.glob("recovered-*.png"))
+        self.assertEqual(len(recovered), 1)
+        with Image.open(recovered[0]) as image:
+            self.assertEqual(image.size, (20, 20))
+
+        source = self.source()
+        scan_id = self.engine.ingest(source)
+        pending = source.with_name(f".immiscan-pending-{scan_id}-{'a' * 32}.png")
+        source.rename(pending)
+        restarted = Engine(Store(self.store.root, self.inbox))
+        restarted.tick()
+        restarted.tick()
+        self.assertFalse(pending.exists())
+        self.assertTrue(Path(self.store.item("scans", scan_id)["original"]).is_file())
+
+    def test_refresh_keeps_copied_and_returned_scans_without_losing_photos(self):
         source = self.source()
         returned_scan = self.engine.ingest(source)
         self.engine.process(returned_scan)
@@ -261,16 +430,16 @@ class ModeTests(Fixture):
         self.engine.tick()
         self.engine.tick()
         duplicate = next(s for s in self.store.rows("scans") if s["id"] != returned_scan)
-        other = self.engine.ingest(source, name="browser-only.png")
         original = Path(self.store.item("scans", returned_scan)["original"])
+        other = self.engine.ingest(original, name="browser-only.png")
         original_bytes = original.read_bytes()
 
         result = self.engine.refresh_scans()
         self.assertEqual(result["added"], 0)
-        self.assertEqual(result["ignored"], 2)
+        self.assertEqual(result["ignored"], 0)
         self.assertEqual(self.store.item("scans", returned_scan)["status"], "recrop")
-        self.assertEqual(self.store.item("scans", duplicate["id"])["status"], "ignored_inbox")
-        self.assertEqual(self.store.item("scans", other)["status"], "ignored_inbox")
+        self.assertEqual(self.store.item("scans", duplicate["id"])["status"], "inbox")
+        self.assertEqual(self.store.item("scans", other)["status"], "inbox")
         self.assertEqual(original.read_bytes(), original_bytes)
         self.assertEqual([p["status"] for p in self.store.rows("photos")], ["returned", "returned"])
         self.engine.tick()
@@ -280,7 +449,7 @@ class ModeTests(Fixture):
         self.engine.ignore_scan(returned_scan)
         self.assertEqual(self.store.item("scans", returned_scan)["status"], "ignored_recrop")
         self.engine.refresh_scans()
-        self.assertEqual(self.store.item("scans", returned_scan)["status"], "recrop")
+        self.assertEqual(self.store.item("scans", returned_scan)["status"], "ignored_recrop")
 
     def test_refresh_does_not_requeue_completed_scan_after_file_timestamp_changes(self):
         source = self.source()
@@ -288,7 +457,6 @@ class ModeTests(Fixture):
         self.engine.tick()
         scan_id = self.store.rows("scans")[0]["id"]
         self.engine.process(scan_id)
-        os.utime(source, (time.time() - 20, time.time() - 20))
         self.engine.refresh_scans()
         self.engine.tick()
         self.engine.tick()
@@ -604,10 +772,10 @@ class WebTests(Fixture):
         result = self.client.post(f"/api/scans/{scan['id']}/ignore", json={}, headers=self.headers)
         self.assertEqual(result.status_code, 200)
         self.assertEqual(self.store.item("scans", scan["id"])["status"], "ignored_inbox")
-        self.assertTrue(source.is_file())
+        self.assertFalse(source.exists())
         result = self.client.post("/api/scans/refresh", json={}, headers=self.headers)
         self.assertEqual(result.status_code, 200)
-        self.assertEqual(self.store.item("scans", scan["id"])["status"], "inbox")
+        self.assertEqual(self.store.item("scans", scan["id"])["status"], "ignored_inbox")
         self.assertEqual(self.client.get("/api/state", headers=self.headers).json["margin"], self.store.config()["margin"])
 
     def test_white_measurements_use_real_crops_and_saved_photo(self):
