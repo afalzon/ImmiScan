@@ -5,6 +5,7 @@ services:
     user: "${PUID:-1000}:${PGID:-1000}"
     environment:
       IMMISCAN_PASSWORD: ${IMMISCAN_PASSWORD:?Set a strong IMMISCAN_PASSWORD in .env}
+      IMMISCAN_SECURE_COOKIE: ${IMMISCAN_SECURE_COOKIE:-0}
       TZ: ${TZ:-UTC}
     ports:
       - "${BIND_ADDRESS:-127.0.0.1}:${PORT:-8088}:8088"

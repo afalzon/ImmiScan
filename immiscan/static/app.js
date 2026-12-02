@@ -1,4 +1,6 @@
 const $ = id => document.getElementById(id);
+const profileId = document.body.dataset.profile;
+const isAdmin = document.body.dataset.admin === 'true';
 let tab = 'scans', selected = null, state = {scans: [], photos: []}, regions = [], regionIndex = -1;
 let scanImage = null, dragStart = null, loading = false, settingsLoaded = false, lastMessage = '';
 let photoCropping = false;
@@ -6,15 +8,21 @@ let initialNavigation = true, userNavigated = false;
 let whiteAnalysisVersion = 0;
 
 async function api(path, body) {
-  const options = body === undefined ? {} : {
-    method: 'POST', headers: {'X-ImmiScan': '1'}, body: body instanceof FormData ? body : JSON.stringify(body)
-  };
+  const options = {headers: {'X-ImmiScan-Profile': profileId}};
+  if (body !== undefined) {
+    options.method = 'POST';
+    options.headers['X-ImmiScan'] = '1';
+    options.body = body instanceof FormData ? body : JSON.stringify(body);
+  }
   if (body !== undefined && !(body instanceof FormData)) options.headers['Content-Type'] = 'application/json';
   const response = await fetch('/api' + path, options);
-  if (response.status === 401) throw new Error('Session authentication failed. Reload and sign in again.');
+  if (response.status === 401) throw new Error('Session expired. Reload and sign in again.');
   const result = await response.json();
   if (!response.ok) throw new Error(result.error || `Request failed (${response.status}).`);
   return result;
+}
+function imageUrl(kind, id) {
+  return '/api/image/' + kind + '/' + id + '?profile=' + encodeURIComponent(profileId) + '&v=' + Date.now();
 }
 
 function notice(text) { $('notice').textContent = text; }
@@ -105,7 +113,7 @@ async function refresh() {
   $('modeSelect').value = state.mode;
   $('activity').textContent = state.active ? 'Working — ' + state.active.split(':')[0] : 'Ready';
   if (state.message && state.message !== lastMessage) { notice(state.message); lastMessage = state.message; }
-  if (tab !== 'settings') {
+  if (['scans', 'photos', 'imported'].includes(tab)) {
     sidebar();
     if (selected && !current()) choose(null);
     lockReview();
@@ -139,10 +147,10 @@ function choose(id) {
       paint();
     };
     image.onerror = () => notice('Cannot preview this scan. Check its error message or upload a readable copy.');
-    image.src = '/api/image/scans/' + id;
+    image.src = imageUrl('scans', id);
   } else {
     $('photo').hidden = !item.file_available;
-    if (item.file_available) $('photo').src = '/api/image/photos/' + id + '?v=' + Date.now();
+    if (item.file_available) $('photo').src = imageUrl('photos', id);
     const info = item.metadata;
     $('date').value = info.date;
     $('tags').value = info.tags.join(', ');
@@ -163,8 +171,12 @@ function switchTab(next) {
     else element.removeAttribute('aria-current');
   }
   $('settings').hidden = tab !== 'settings';
-  $('workspace').hidden = tab === 'settings';
+  $('profiles').hidden = tab !== 'profiles';
+  $('account').hidden = tab !== 'account';
+  $('workspace').hidden = ['settings', 'profiles', 'account'].includes(tab);
   if (tab === 'settings') action(loadSettings);
+  else if (tab === 'profiles') action(loadProfiles, profilesNotice);
+  else if (tab === 'account') $('accountNotice').textContent = '';
   else choose(null);
 }
 for (const element of document.querySelectorAll('[data-tab]')) element.addEventListener('click', () => {
@@ -466,7 +478,7 @@ $('cropPhoto').addEventListener('click', () => {
   image.onerror = () => {
     if (selected === id && tab === 'photos' && photoCropping) notice('Cannot load the photo for cropping.');
   };
-  image.src = '/api/image/photos/' + id + '?v=' + Date.now();
+  image.src = imageUrl('photos', id);
 });
 function finishPhotoCrop() {
   photoCropping = false; scanImage = null; regions = []; regionIndex = -1; dragStart = null;
@@ -485,7 +497,7 @@ $('applyPhotoCrop').addEventListener('click', () => action(async () => {
   if (selected !== id || tab !== 'photos' || !photoCropping) return;
   clearWhiteAnalysis();
   finishPhotoCrop();
-  $('photo').src = '/api/image/photos/' + id + '?v=' + Date.now();
+  $('photo').src = imageUrl('photos', id);
   notice(result.message);
 }));
 function previewFineRotation() {
@@ -515,7 +527,7 @@ $('applyFine').addEventListener('click', () => action(async () => {
   clearWhiteAnalysis();
   $('fineAngle').value = '0';
   previewFineRotation();
-  $('photo').src = '/api/image/photos/' + id + '?v=' + Date.now();
+  $('photo').src = imageUrl('photos', id);
   notice(result.message);
 }));
 $('importOne').addEventListener('click', () => action(async () => {
@@ -561,5 +573,83 @@ $('test').addEventListener('click', () => action(async () => {
   const result = await api('/test-connection', {});
   settingsNotice(result.message + ' Version: ' + result.version);
 }, settingsNotice));
+
+function profilesNotice(text) { $('profilesNotice').textContent = text; }
+async function loadProfiles() {
+  const result = await api('/profiles');
+  const select = $('profileSelect');
+  select.replaceChildren(new Option('Admin', 'admin'));
+  for (const profile of result.profiles.filter(item => item.kind === 'open'))
+    select.add(new Option(profile.name, profile.id));
+  select.value = result.active;
+  const list = $('profileList'); list.replaceChildren();
+  for (const profile of result.profiles) {
+    const card = document.createElement('div'); card.className = 'card';
+    const title = document.createElement('strong');
+    title.textContent = profile.name + (profile.kind === 'user' ? ' — user: ' + profile.username : ' — open profile');
+    const folder = document.createElement('p'); folder.className = 'muted'; folder.textContent = 'Input folder: ' + profile.input_root;
+    card.append(title, folder);
+    if (profile.kind === 'user') {
+      const form = document.createElement('form');
+      const label = document.createElement('label'); label.textContent = 'New temporary password';
+      const input = document.createElement('input'); input.type = 'password'; input.minLength = 10;
+      input.maxLength = 256; input.required = true; input.autocomplete = 'new-password';
+      label.append(input);
+      const submit = document.createElement('button'); submit.type = 'submit'; submit.textContent = 'Reset password';
+      form.append(label, submit);
+      form.addEventListener('submit', event => {
+        event.preventDefault();
+        action(async () => {
+          if (!confirm('Reset this user’s password and sign them out? They must change the temporary password at their next login.')) return;
+          const response = await api('/profiles/' + profile.id + '/reset-password', {password: input.value});
+          input.value = '';
+          profilesNotice(response.message);
+        }, profilesNotice);
+      });
+      card.append(form);
+    }
+    list.append(card);
+  }
+}
+$('profileForm').elements.kind.addEventListener('change', () => {
+  const isUser = $('profileForm').elements.kind.value === 'user';
+  $('userFields').hidden = !isUser;
+  for (const name of ['username', 'password']) $('profileForm').elements[name].required = isUser;
+});
+$('profileForm').addEventListener('submit', event => {
+  event.preventDefault();
+  action(async () => {
+    const form = $('profileForm'), fields = form.elements;
+    const data = {name: fields.name.value, kind: fields.kind.value, input_root: fields.input_root.value};
+    if (data.kind === 'user') { data.username = fields.username.value; data.password = fields.password.value; }
+    await api('/profiles', data);
+    form.reset(); $('userFields').hidden = true; fields.username.required = false; fields.password.required = false;
+    await loadProfiles(); profilesNotice('Profile created.');
+  }, profilesNotice);
+});
+$('profileSelect').addEventListener('change', () => {
+  if (loading) { $('profileSelect').value = profileId; return; }
+  action(async () => {
+  const next = $('profileSelect').value;
+  if (next === profileId) return;
+  if (!confirm('Switch profiles? Unsaved edits on this page will be lost.')) {
+    $('profileSelect').value = profileId;
+    return;
+  }
+  try { await api('/profiles/switch', {id: next}); location.reload(); }
+  catch (error) { $('profileSelect').value = profileId; throw error; }
+  });
+});
+$('account').addEventListener('submit', event => {
+  event.preventDefault();
+  action(async () => {
+    const fields = $('account').elements;
+    if (fields.new_password.value !== fields.confirm_password.value) throw new Error('New passwords do not match.');
+    const result = await api('/change-password', {current_password: fields.current_password.value, new_password: fields.new_password.value});
+    $('account').reset(); $('accountNotice').textContent = result.message;
+  }, text => { $('accountNotice').textContent = text; });
+});
+$('logout').addEventListener('click', () => action(async () => { await api('/logout', {}); location.reload(); }));
+if (isAdmin) loadProfiles().catch(error => notice(error.message));
 refresh().catch(error => notice(error.message));
 setInterval(() => { if (!loading) refresh().catch(error => notice(error.message)); }, 3000);

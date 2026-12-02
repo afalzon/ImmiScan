@@ -124,8 +124,43 @@ docker compose up -d --build
 docker compose logs -f
 ```
 
-Open `http://localhost:8088` on the Docker host. Username: **admin**.
-Password: `IMMISCAN_PASSWORD` from `.env`. This is separate from Immich.
+Open `http://localhost:8088` on the Docker host and sign in. The administrator
+username is **admin** and its password is `IMMISCAN_PASSWORD` from `.env`.
+This is separate from Immich. Existing scans and settings remain in the admin
+profile after upgrading.
+The installed version appears beneath the logo on both the sign-in and main
+pages. Rebuild and recreate the container to deploy a newer version.
+
+### Profiles and user accounts
+
+Sign in as **admin**, then click **Profiles** in the header to create profiles
+and manage users. Use the **Profile** dropdown to select an open profile;
+the **Settings** gear edits that selected profile's settings and Immich API key.
+Protected users see only their own settings, not the admin's profile controls.
+
+The admin can create **open profiles**, which only the admin can select, and
+**users**, who sign in with their own username and password. Each has a
+separate queue, output files, settings and Immich API key. The admin chooses a
+temporary password when creating or resetting a user; that user must change it
+at sign-in. A reset signs out existing user sessions. The admin cannot switch
+into password-protected accounts, but can reset a password and sign in as that
+user, and the NAS administrator can access the underlying files; these accounts
+are not private from a trusted administrator.
+
+Create a separate, existing subfolder under `SCAN_PATH` for each profile before
+adding it. The container needs write/delete permission on that folder to clear
+successfully copied scans. Profile input folders cannot overlap.
+Use the container path (for example `/input/family`) when creating a profile.
+The assigned input root stays with that profile; its inbox setting may point
+to that folder or a subfolder.
+Each profile processes its own waiting scans independently, including while
+another profile is selected. Changing profiles discards unsaved edits; other
+open tabs must be reloaded before they can operate on the new profile.
+
+Passwords are stored as salted hashes. Sessions expire after 12 hours. Sign-in
+attempts are limited per connecting IP address; a reverse proxy may make users
+share the same limit. Back up `profiles.sqlite3`, `.session-key`, and all of
+`/data`; the profile databases also contain Immich API keys.
 
 ### NAS / remote access
 
@@ -138,8 +173,10 @@ Password: `IMMISCAN_PASSWORD` from `.env`. This is separate from Immich.
 - The default binds localhost only. A safer remote option is
   `ssh -L 8088:127.0.0.1:8088 your-user@your-nas`, then browse localhost.
 - For regular use, put it behind an HTTPS reverse proxy. Preserve the Host
-  and Origin headers. Plain HTTP Basic authentication is not encrypted;
-  never expose it directly to the internet or an untrusted network.
+  and Origin headers. When accessing only through HTTPS, set
+  `IMMISCAN_SECURE_COOKIE=1` and recreate the container. Plain HTTP does not
+  encrypt passwords or sessions; never expose it directly to the internet or
+  an untrusted network.
 
 Configure your Immich URL and API key in the web interface, then test the
 connection. They are not required just to scan and crop. After upgrading
@@ -231,7 +268,6 @@ existing asset; it does not overwrite its existing date or metadata.
   preserved in cropped JPEGs; the source scan is retained unchanged.
 - Only one ImmiScan process/container may use a data directory. The worker
   is serial; interrupted operations are marked for retry after restart.
-  There is no automatic deletion/retention policy.
 
 ## Development
 
