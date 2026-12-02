@@ -1,18 +1,25 @@
 import hmac
+import hashlib
 import io
 import logging
+import os
+import secrets
 import tempfile
+import threading
+import time
+from datetime import timedelta
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from flask import Flask, jsonify, render_template, request, send_file
+from flask import Flask, g, jsonify, render_template, request, send_file, session
 from werkzeug.exceptions import HTTPException
+from werkzeug.local import LocalProxy
 from werkzeug.utils import secure_filename
 
 from . import imaging
-from .engine import Engine, HANDLED
+from .engine import HANDLED
 from .immich import Immich
-from .store import Store
+from .profiles import Profiles
 
 
 def create_app(root: Path, input_root: Path, password: str) -> Flask:
@@ -20,21 +27,83 @@ def create_app(root: Path, input_root: Path, password: str) -> Flask:
         raise ValueError("Set a strong IMMISCAN_PASSWORD before starting ImmiScan.")
     app = Flask(__name__)
     app.config["MAX_CONTENT_LENGTH"] = 100 * 1024 * 1024
-    store = Store(root, input_root)
-    engine = Engine(store)
-    app.extensions["engine"] = engine
+    app.config.update(SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SAMESITE="Strict",
+                      SESSION_COOKIE_SECURE=os.environ.get("IMMISCAN_SECURE_COOKIE") == "1",
+                      PERMANENT_SESSION_LIFETIME=timedelta(hours=12), SESSION_REFRESH_EACH_REQUEST=False)
+    profiles = Profiles(root, input_root)
+    secret_path = profiles.root / ".session-key"
+    try:
+        fd = os.open(secret_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "wb") as file:
+            file.write(secrets.token_bytes(32))
+    except FileExistsError:
+        pass
+    secret = secret_path.read_bytes()
+    if len(secret) != 32:
+        raise ValueError("Invalid session key. Restore the original /data/.session-key.")
+    app.secret_key = secret
+    admin_version = hmac.new(secret, password.encode(), hashlib.sha256).hexdigest()
+    app.extensions["profiles"] = profiles
+    app.extensions["engine"] = profiles.engines["admin"]
+    login_lock = threading.Lock()
+    attempts = {}
+    engine = LocalProxy(lambda: g.engine)
+    store = LocalProxy(lambda: g.engine.store)
+
+    def identity():
+        account = session.get("account")
+        if not profiles.session_valid(session.get("token"), account):
+            profiles.revoke_session(session.get("token"))
+            session.clear()
+            return None
+        if account == "admin":
+            if not hmac.compare_digest(str(session.get("version", "")), admin_version):
+                profiles.revoke_session(session.get("token"))
+                session.clear()
+                return None
+            return {"id": "admin", "name": "Admin", "kind": "admin", "must_change": False}
+        if not isinstance(account, str):
+            return None
+        try:
+            profile = profiles.item(account)
+        except ValueError:
+            profiles.revoke_session(session.get("token"))
+            session.clear()
+            return None
+        if profile["kind"] != "user" or profile["version"] != session.get("version"):
+            profiles.revoke_session(session.get("token"))
+            session.clear()
+            return None
+        return profile
 
     @app.before_request
     def authorize():
-        if request.path == "/health":
-            return None
-        auth = request.authorization
-        if not auth or auth.type.lower() != "basic" or not hmac.compare_digest(auth.username or "", "admin") or not hmac.compare_digest((auth.password or "").encode(), password.encode()):
-            return ("Authentication required", 401, {"WWW-Authenticate": 'Basic realm="ImmiScan", charset="UTF-8"'})
         if request.method not in {"GET", "HEAD", "OPTIONS"}:
             origin = urlsplit(request.headers.get("Origin", ""))
             if origin.netloc != request.host or origin.scheme not in {"http", "https"} or request.headers.get("X-ImmiScan") != "1":
                 return jsonify(error="Invalid request origin."), 403
+        if request.path in {"/health", "/", "/api/login", "/api/session"} or request.endpoint == "static":
+            return None
+        account = identity()
+        if not account:
+            return jsonify(error="Sign in required."), 401
+        if request.path in {"/api/logout", "/api/change-password"}:
+            g.account = account
+            return None
+        if account["must_change"]:
+            return jsonify(error="Change your temporary password before continuing."), 403
+        active = session.get("active", account["id"])
+        if account["id"] == "admin" and active != "admin":
+            profile = profiles.item(active)
+            if profile["kind"] != "open":
+                return jsonify(error="This profile cannot be opened by the admin."), 403
+        elif account["id"] != "admin" and active != account["id"]:
+            return jsonify(error="This profile is not available."), 403
+        requested = request.args.get("profile") if request.endpoint == "image" else request.headers.get("X-ImmiScan-Profile")
+        if requested != active:
+            return jsonify(error="The active profile changed. Reload this page before continuing."), 409
+        g.account, g.profile_id = account, active
+        g.engine = profiles.engines[active]
         return None
 
     @app.after_request
@@ -63,12 +132,109 @@ def create_app(root: Path, input_root: Path, password: str) -> Flask:
 
     @app.get("/health")
     def health():
-        healthy = engine.thread is None or engine.thread.is_alive()
+        healthy = all(worker.thread is None or worker.thread.is_alive() for worker in list(profiles.engines.values()))
         return jsonify(status="ok" if healthy else "worker stopped"), 200 if healthy else 503
 
     @app.get("/")
     def index():
-        return render_template("index.html")
+        account = identity()
+        if not account or account["must_change"]:
+            return render_template("login.html")
+        active = session.get("active", account["id"])
+        profile_name = account["name"] if active == account["id"] else profiles.item(active)["name"]
+        return render_template("index.html", profile_id=active, is_admin=account["id"] == "admin",
+                               account_name=account["name"], profile_name=profile_name)
+
+    @app.get("/api/session")
+    def session_info():
+        account = identity()
+        return jsonify(authenticated=bool(account), must_change=bool(account and account["must_change"]),
+                       username=account.get("username") if account and account["id"] != "admin" else "admin" if account else "")
+
+    @app.post("/api/login")
+    def login():
+        now = time.monotonic()
+        address = request.remote_addr or ""
+        with login_lock:
+            for key in list(attempts):
+                attempts[key] = [attempt for attempt in attempts[key] if now - attempt < 60]
+                if not attempts[key]:
+                    del attempts[key]
+            history = attempts.setdefault(address, [])
+            if len(history) >= 10:
+                return jsonify(error="Too many sign-in attempts. Wait a minute and try again."), 429
+            history.append(now)
+        data = body()
+        username, supplied = data.get("username"), data.get("password")
+        if not isinstance(username, str) or len(username) > 32 or not isinstance(supplied, str) or len(supplied) > 256:
+            raise ValueError("Enter a valid username and password.")
+        if username.lower() == "admin" and hmac.compare_digest(supplied.encode(), password.encode()):
+            account, version, must_change = "admin", admin_version, False
+        else:
+            profile = profiles.authenticate(username, supplied)
+            if not profile:
+                return jsonify(error="Incorrect username or password."), 401
+            account, version, must_change = profile["id"], profile["version"], bool(profile["must_change"])
+        with login_lock:
+            attempts.pop(address, None)
+        profiles.revoke_session(session.get("token"))
+        session.clear()
+        session.permanent = True
+        session.update(account=account, active=account, version=version, token=profiles.create_session(account))
+        return jsonify(must_change=must_change)
+
+    @app.post("/api/logout")
+    def logout():
+        profiles.revoke_session(session.get("token"))
+        session.clear()
+        return jsonify(message="Signed out.")
+
+    @app.post("/api/change-password")
+    def change_password():
+        if g.account["id"] == "admin":
+            raise ValueError("Change the admin password through IMMISCAN_PASSWORD in the container configuration.")
+        data = body()
+        version = profiles.change_password(g.account["id"], data.get("current_password"), data.get("new_password"))
+        session["version"] = version
+        return jsonify(message="Password changed.")
+
+    def require_admin():
+        if g.account["id"] != "admin":
+            return jsonify(error="Admin access required."), 403
+        return None
+
+    @app.get("/api/profiles")
+    def list_profiles():
+        denied = require_admin()
+        if denied:
+            return denied
+        return jsonify(profiles=profiles.list(), active=g.profile_id)
+
+    @app.post("/api/profiles")
+    def create_profile():
+        denied = require_admin()
+        if denied:
+            return denied
+        return jsonify(profile=profiles.create(body()))
+
+    @app.post("/api/profiles/<profile_id>/reset-password")
+    def reset_password(profile_id):
+        denied = require_admin()
+        if denied:
+            return denied
+        profiles.reset_password(profile_id, body().get("password"))
+        return jsonify(message="Temporary password set. The user must change it at sign-in.")
+
+    @app.post("/api/profiles/switch")
+    def switch_profile():
+        denied = require_admin()
+        if denied:
+            return denied
+        profile_id = body().get("id")
+        if profile_id != "admin" and (not isinstance(profile_id, str) or profiles.item(profile_id)["kind"] != "open"):
+            raise ValueError("Only open profiles can be selected by the admin.")
+        session["active"] = profile_id
+        return jsonify(message="Profile changed.")
 
     @app.get("/api/state")
     def state():
@@ -93,7 +259,13 @@ def create_app(root: Path, input_root: Path, password: str) -> Flask:
     @app.post("/api/settings")
     def save_settings():
         data = body()
-        with engine.lock:
+        with profiles.lock, engine.lock:
+            if "inbox" in data:
+                profiles.validate_inbox(g.profile_id, data["inbox"])
+            if g.profile_id == "admin":
+                for key in ("originals", "cropped"):
+                    if key in data and isinstance(data[key], str) and Path(data[key]).resolve().is_relative_to(profiles.root / "profiles"):
+                        raise ValueError("Admin output folders cannot be inside another profile's data directory.")
             clear_key = data.pop("clear_api_key", False)
             if not isinstance(clear_key, bool):
                 raise ValueError("Invalid clear API key option.")

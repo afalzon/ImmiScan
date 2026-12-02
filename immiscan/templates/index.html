@@ -8,10 +8,14 @@
   <link rel="stylesheet" href="/static/style.css">
   <script src="/static/app.js" defer></script>
 </head>
-<body>
+<body data-profile="{{ profile_id }}" data-admin="{{ 'true' if is_admin else 'false' }}">
   <header>
     <div class="brand"><h1><img src="/static/logo.png" alt="ImmiScan"></h1><p>Scanned photos, sorted and imported.</p></div>
     <div class="header-actions">
+      <label id="profileControl" class="mode-control" {% if not is_admin %}hidden{% endif %}>Profile
+        <select id="profileSelect" aria-label="Active profile"><option value="{{ profile_id }}">{{ profile_name }}</option></select>
+      </label>
+      <span class="muted">{{ account_name }}</span>
       <label class="mode-control">Mode
         <select id="modeSelect" aria-label="Processing mode">
           <option value="manual">Manual</option>
@@ -25,6 +29,9 @@
           <circle cx="12" cy="12" r="3"/>
         </svg>
       </button>
+      <button id="manageProfiles" type="button" class="secondary" data-tab="profiles" {% if not is_admin %}hidden{% endif %}>Profiles</button>
+      <button id="manageAccount" type="button" class="secondary" data-tab="account" {% if is_admin %}hidden{% endif %}>Password</button>
+      <button id="logout" type="button" class="secondary">Sign out</button>
     </div>
   </header>
   <nav aria-label="Workflow">
@@ -153,6 +160,32 @@
         <div id="importedInfo" class="card" hidden></div>
       </div>
     </section>
+    <section id="profiles" class="card settings" hidden>
+      <h2>Profiles and users</h2>
+      <p class="muted">Create the input subfolder on the NAS first. Open profiles are available only to the admin. Users sign in with their own password; their temporary password must be changed on first login.</p>
+      <form id="profileForm">
+        <div class="grid">
+          <label>Profile name<input name="name" maxlength="80" required></label>
+          <label>Profile type<select name="kind"><option value="open">Open profile (admin only)</option><option value="user">User with password</option></select></label>
+        </div>
+        <label>Input folder inside /input<input name="input_root" placeholder="/input/folder" required></label>
+        <div id="userFields" class="grid" hidden>
+          <label>Username<input name="username" minlength="3" maxlength="32" autocomplete="off"></label>
+          <label>Temporary password<input name="password" type="password" minlength="10" maxlength="256" autocomplete="new-password"></label>
+        </div>
+        <button type="submit">Create profile</button>
+      </form>
+      <p id="profilesNotice" role="status" aria-live="polite"></p>
+      <div id="profileList"></div>
+    </section>
+    <form id="account" class="card settings" hidden>
+      <h2>Change password</h2>
+      <label>Current password<input name="current_password" type="password" autocomplete="current-password" required></label>
+      <label>New password<input name="new_password" type="password" autocomplete="new-password" minlength="10" maxlength="256" required></label>
+      <label>Confirm new password<input name="confirm_password" type="password" autocomplete="new-password" required></label>
+      <button type="submit">Change password</button>
+      <p id="accountNotice" role="status" aria-live="polite"></p>
+    </form>
     <form id="settings" class="card settings" hidden>
       <h2>Processing &amp; connection</h2>
       <div class="grid">

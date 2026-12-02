@@ -1,4 +1,3 @@
-import base64
 import io
 import json
 import os
@@ -526,11 +525,12 @@ class WebTests(Fixture):
         super().setUp()
         self.app = create_app(self.store.root, self.inbox, "test-password")
         self.client = self.app.test_client()
-        self.headers = {"Authorization": "Basic " + base64.b64encode(b"admin:test-password").decode(),
-                        "Origin": "http://localhost", "X-ImmiScan": "1"}
+        self.headers = {"Origin": "http://localhost", "X-ImmiScan": "1", "X-ImmiScan-Profile": "admin"}
+        result = self.client.post("/api/login", json={"username": "admin", "password": "test-password"}, headers=self.headers)
+        self.assertEqual(result.status_code, 200)
 
     def test_authentication_and_origin_protection(self):
-        self.assertEqual(self.client.get("/api/settings").status_code, 401)
+        self.assertEqual(self.app.test_client().get("/api/settings").status_code, 401)
         headers = dict(self.headers, Origin="http://other-site")
         self.assertEqual(self.client.post("/api/settings", json={}, headers=headers).status_code, 403)
         self.assertEqual(self.client.get("/health").status_code, 200)
@@ -864,6 +864,153 @@ class WebTests(Fixture):
                 rotated = imaging.load_image(path)
                 self.assertGreater(rotated.width, image.width)
                 self.assertGreater(rotated.height, image.height)
+
+
+class ProfileTests(Fixture):
+    def setUp(self):
+        super().setUp()
+        self.admin_scan = self.engine.ingest(self.source())
+        self.store.save_config({"default_tags": "admin-only", "api_key": "admin-key", "watch_enabled": False})
+        self.app = create_app(self.store.root, self.inbox, "test-password")
+        self.admin = self.app.test_client()
+        self.origin = {"Origin": "http://localhost", "X-ImmiScan": "1"}
+        self.headers = {**self.origin, "X-ImmiScan-Profile": "admin"}
+        result = self.admin.post("/api/login", json={"username": "admin", "password": "test-password"}, headers=self.origin)
+        self.assertEqual(result.status_code, 200)
+
+    def create_profile(self, name, kind, username=None):
+        folder = self.inbox / name
+        folder.mkdir(exist_ok=True)
+        data = {"name": name, "kind": kind, "username": username, "input_root": str(folder)}
+        if kind == "user":
+            data["password"] = "temporary-password"
+        result = self.admin.post("/api/profiles", json=data, headers=self.headers)
+        self.assertEqual(result.status_code, 200, result.json)
+        return result.json["profile"]
+
+    def login_user(self, username="alice", password="temporary-password"):
+        client = self.app.test_client()
+        result = client.post("/api/login", json={"username": username, "password": password}, headers=self.origin)
+        return client, result
+
+    def test_existing_admin_data_and_open_profile_isolation(self):
+        profile = self.create_profile("Family", "open")
+        state = self.admin.get("/api/state", headers=self.headers).json
+        self.assertEqual([scan["id"] for scan in state["scans"]], [self.admin_scan])
+        self.assertTrue(self.admin.get("/api/settings", headers=self.headers).json["api_key_set"])
+        result = self.admin.post("/api/profiles/switch", json={"id": profile["id"]}, headers=self.headers)
+        self.assertEqual(result.status_code, 200)
+        self.assertEqual(self.admin.get("/api/state", headers=self.headers).status_code, 409)
+        active = {**self.origin, "X-ImmiScan-Profile": profile["id"]}
+        self.assertEqual(self.admin.get("/api/state", headers=active).json["scans"], [])
+        self.assertEqual(self.admin.get("/api/settings", headers=active).json["default_tags"], "")
+        self.assertFalse(self.admin.get("/api/settings", headers=active).json["api_key_set"])
+        self.assertEqual(self.admin.get(f"/api/image/scans/{self.admin_scan}?profile={profile['id']}", headers=active).status_code, 400)
+        self.assertEqual(self.admin.get(f"/api/image/scans/{self.admin_scan}?profile=admin", headers=active).status_code, 409)
+        self.assertEqual(self.admin.post("/api/settings", json={"default_tags": "family"}, headers=active).status_code, 200)
+        self.assertEqual(self.store.config()["default_tags"], "admin-only")
+        self.assertEqual(self.admin.post("/api/profiles/switch", json={"id": "admin"}, headers=active).status_code, 200)
+        self.assertEqual(self.admin.get("/api/settings", headers=self.headers).json["default_tags"], "admin-only")
+
+    def test_user_forced_password_reset_and_access_boundaries(self):
+        user = self.create_profile("Alice", "user", "alice")
+        open_profile = self.create_profile("Family", "open")
+        self.assertEqual(self.admin.post("/api/profiles/switch", json={"id": user["id"]}, headers=self.headers).status_code, 400)
+        client, result = self.login_user()
+        self.assertEqual(result.status_code, 200)
+        self.assertTrue(result.json["must_change"])
+        user_headers = {**self.origin, "X-ImmiScan-Profile": user["id"]}
+        self.assertEqual(client.get("/api/state", headers=user_headers).status_code, 403)
+        self.assertEqual(client.post("/api/change-password", json={"current_password": "wrong", "new_password": "new-password-123"}, headers=self.origin).status_code, 400)
+        result = client.post("/api/change-password", json={"current_password": "temporary-password",
+                             "new_password": "new-password-123"}, headers=self.origin)
+        self.assertEqual(result.status_code, 200)
+        self.assertEqual(client.get("/api/state", headers=user_headers).json["scans"], [])
+        self.assertEqual(client.get("/api/state", headers=self.headers).status_code, 409)
+        self.assertEqual(client.get("/api/profiles", headers=user_headers).status_code, 403)
+        self.assertEqual(client.post("/api/profiles/switch", json={"id": open_profile["id"]}, headers=user_headers).status_code, 403)
+        self.assertEqual(client.get(f"/api/image/scans/{self.admin_scan}?profile={user['id']}", headers=user_headers).status_code, 400)
+        other_folder = self.inbox / "Family"
+        self.assertEqual(client.post("/api/settings", json={"inbox": str(other_folder)}, headers=user_headers).status_code, 400)
+        self.assertEqual(client.post("/api/settings", json={"api_key": "alice-key", "default_tags": "alice-only"}, headers=user_headers).status_code, 200)
+        self.assertEqual(self.store.config()["api_key"], "admin-key")
+        self.assertEqual(self.app.extensions["profiles"].engines[user["id"]].store.config()["api_key"], "alice-key")
+        self.assertEqual(self.login_user(password="temporary-password")[1].status_code, 401)
+
+        result = self.admin.post(f"/api/profiles/{user['id']}/reset-password",
+                                 json={"password": "replacement-password"}, headers=self.headers)
+        self.assertEqual(result.status_code, 200)
+        self.assertEqual(client.get("/api/state", headers=user_headers).status_code, 401)
+        self.assertEqual(self.login_user(password="new-password-123")[1].status_code, 401)
+        replacement, result = self.login_user(password="replacement-password")
+        self.assertTrue(result.json["must_change"])
+        self.assertEqual(replacement.get("/api/settings", headers=user_headers).status_code, 403)
+
+    def test_profile_input_validation_and_login_revocation(self):
+        user = self.create_profile("Alice", "user", "alice")
+        nested = self.inbox / "Alice" / "nested"
+        nested.mkdir()
+        result = self.admin.post("/api/profiles", json={"name": "nested", "kind": "open", "input_root": str(nested)}, headers=self.headers)
+        self.assertEqual(result.status_code, 400)
+        result = self.admin.post("/api/profiles", json={"name": "Alice", "kind": "open", "input_root": str(self.inbox)}, headers=self.headers)
+        self.assertEqual(result.status_code, 400)
+        self.assertEqual(self.admin.post("/api/settings", json={"inbox": user["input_root"]}, headers=self.headers).status_code, 400)
+        cookie = self.admin.get_cookie("session").value
+        self.assertEqual(self.admin.post("/api/logout", json={}, headers=self.origin).status_code, 200)
+        replay = self.app.test_client()
+        replay.set_cookie("session", cookie)
+        self.assertEqual(replay.get("/api/state", headers=self.headers).status_code, 401)
+        self.assertEqual(replay.post("/api/login", json={"username": "admin", "password": "test-password"},
+                                     headers={"Origin": "http://other-site", "X-ImmiScan": "1"}).status_code, 403)
+
+    def test_profile_cannot_contain_existing_admin_inbox(self):
+        nested = self.inbox / "Family" / "admin"
+        nested.mkdir(parents=True)
+        self.assertEqual(self.admin.post("/api/settings", json={"inbox": str(nested)}, headers=self.headers).status_code, 200)
+        result = self.admin.post("/api/profiles", json={"name": "Family", "kind": "open",
+                                 "input_root": str(nested.parent)}, headers=self.headers)
+        self.assertEqual(result.status_code, 400)
+        self.assertEqual(self.app.extensions["profiles"].list(), [])
+
+    def test_profile_workers_and_restart_persist_independent_state(self):
+        profile = self.create_profile("Family", "open")
+        manager = self.app.extensions["profiles"]
+        worker = manager.engines[profile["id"]]
+        worker.store.save_config({"mode": "semi", "default_tags": "family"})
+        source = self.inbox / "Family" / "scan.png"
+        scan_image().save(source)
+        os.utime(source, (time.time() - 10, time.time() - 10))
+        worker.tick()
+        worker.tick()
+        scan_id = worker.store.rows("scans")[0]["id"]
+        self.assertEqual(worker.store.item("scans", scan_id)["status"], "processed")
+        self.assertEqual(self.store.item("scans", self.admin_scan)["status"], "inbox")
+        manager.start()
+        try:
+            self.assertTrue(all(engine.thread.is_alive() for engine in manager.engines.values()))
+        finally:
+            manager.stop()
+        restarted = create_app(self.store.root, self.inbox, "test-password")
+        saved = restarted.extensions["profiles"].engines[profile["id"]].store
+        self.assertEqual(saved.config()["default_tags"], "family")
+        self.assertEqual(saved.item("scans", scan_id)["status"], "processed")
+        self.assertEqual(restarted.extensions["engine"].store.config()["default_tags"], "admin-only")
+
+    def test_login_throttle_and_admin_password_change_invalidate_session(self):
+        cookie = self.admin.get_cookie("session").value
+        restarted = create_app(self.store.root, self.inbox, "different-admin-password")
+        previous = restarted.test_client()
+        previous.set_cookie("session", cookie)
+        self.assertEqual(previous.get("/api/state", headers=self.headers).status_code, 401)
+        with patch("immiscan.web.time.monotonic", return_value=1000):
+            for _ in range(10):
+                result = self.app.test_client().post("/api/login", json={"username": "admin", "password": "wrong"}, headers=self.origin)
+                self.assertEqual(result.status_code, 401)
+            result = self.app.test_client().post("/api/login", json={"username": "admin", "password": "test-password"}, headers=self.origin)
+            self.assertEqual(result.status_code, 429)
+        with patch("immiscan.web.time.monotonic", return_value=1061):
+            result = self.app.test_client().post("/api/login", json={"username": "admin", "password": "test-password"}, headers=self.origin)
+            self.assertEqual(result.status_code, 200)
 
 
 if __name__ == "__main__":
