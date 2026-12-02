@@ -72,8 +72,9 @@ def create_app(root: Path, input_root: Path, password: str) -> Flask:
 
     @app.get("/api/state")
     def state():
+        config = store.config()
         return jsonify(scans=store.rows("scans"), photos=store.rows("photos"),
-                       active=engine.active, message=engine.message, mode=store.config()["mode"])
+                       active=engine.active, message=engine.message, mode=config["mode"], margin=config["margin"])
 
     @app.get("/api/settings")
     def settings():
@@ -134,6 +135,15 @@ def create_app(root: Path, input_root: Path, password: str) -> Flask:
     def detect(scan_id):
         with engine.lock:
             return jsonify(engine.detect(scan_id))
+
+    @app.post("/api/scans/refresh")
+    def refresh_scans():
+        return jsonify(engine.refresh_scans())
+
+    @app.post("/api/scans/<scan_id>/ignore")
+    def ignore_scan(scan_id):
+        engine.ignore_scan(scan_id)
+        return jsonify(message=engine.message)
 
     @app.post("/api/scans/<scan_id>/process")
     def process(scan_id):

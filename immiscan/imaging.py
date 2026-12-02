@@ -23,7 +23,8 @@ def validate_regions(regions: object) -> list[dict[str, float]]:
         raise ValueError("Draw between 1 and 50 photo regions.")
     result = []
     for region in regions:
-        if not isinstance(region, dict) or set(region) != {"x", "y", "w", "h", "angle"}:
+        if (not isinstance(region, dict)
+                or set(region) not in ({"x", "y", "w", "h", "angle"}, {"x", "y", "w", "h", "angle", "margin"})):
             raise ValueError("Each crop needs x, y, w, h and angle.")
         values = {}
         for key, value in region.items():
@@ -34,6 +35,8 @@ def validate_regions(regions: object) -> list[dict[str, float]]:
                 and 0.005 <= values["w"] <= 1.5 and 0.005 <= values["h"] <= 1.5
                 and -180 <= values["angle"] <= 180):
             raise ValueError("Crop coordinates are outside the allowed range.")
+        if "margin" in values and not -0.3 <= values["margin"] <= 0.2:
+            raise ValueError("Crop margin must be between -30% and 20%.")
         result.append(values)
     return result
 

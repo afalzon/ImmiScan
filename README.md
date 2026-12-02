@@ -24,7 +24,15 @@ waiting scans and photos. It does not retry failed items indefinitely.
 
 - **Scanned / uploaded** — watched-folder scans and browser uploads, with a
   multi-region crop editor. Drag a rectangle for each photo, or detect
-  outlines. Adjust the centre, dimensions and deskew angle numerically.
+  outlines. Adjust the centre, dimensions, deskew angle and margin for each
+  photo. Margins start at the configured default; negative margins trim and
+  positive margins expand the crop. The dashed outline shows the final crop.
+  **Ignore scan** hides a selected entry without deleting its original or
+  photos. **Refresh Step 1** reconciles the queue with the current watched
+  folder, hiding unmatched entries (including browser uploads) and identical
+  duplicate entries with the same name and content. Ignored scans still in the folder can reappear on
+  refresh. Completed scans stay completed; original files and photo history
+  are retained. Wait for queued work and file transfers to finish first.
 - **Cropped & rotated** — review the results, preview and apply rotations
   using 90°, 45°, or 1° buttons or enter an angle in 0.1° increments, enter dates and
   tags, save with Enter, or import. Use **Crop photo** to trim the current

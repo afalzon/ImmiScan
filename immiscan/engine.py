@@ -21,6 +21,21 @@ log = logging.getLogger(__name__)
 HANDLED = (OSError, ValueError, ImportFailure, cv2.error, Image.DecompressionBombError)
 
 
+def source_fingerprint(source: Path, stat: os.stat_result) -> str:
+    signature = (stat.st_size, stat.st_mtime_ns)
+    return hashlib.sha256(f"{source.resolve()}:{signature}".encode()).hexdigest()
+
+
+def file_hash(path: Path) -> str:
+    before = path.stat()
+    with path.open("rb") as file:
+        digest = hashlib.file_digest(file, "sha256").hexdigest()
+    after = path.stat()
+    if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
+        raise ValueError(f"{path.name} changed while refreshing. Wait until copying finishes and try again.")
+    return digest
+
+
 class Engine:
     def __init__(self, store: Store):
         self.store = store
@@ -95,7 +110,7 @@ class Engine:
             seen[str(source)] = signature
             if not stat.st_size or self.observed.get(str(source)) != signature or time.time() - stat.st_mtime < 5:
                 continue
-            fingerprint = hashlib.sha256(f"{source.resolve()}:{signature}".encode()).hexdigest()
+            fingerprint = source_fingerprint(source, stat)
             try:
                 self.ingest(source, fingerprint)
             except HANDLED as error:
@@ -106,6 +121,91 @@ class Engine:
                 self.message = f"{source.name}: {error}"
                 log.error("Inbox scan rejected: %s", self.message)
         self.observed = seen
+
+    def ignore_scan(self, scan_id: str):
+        with self.lock:
+            if not self.tasks.empty():
+                raise ValueError("Wait for queued processing and imports to finish before ignoring a scan.")
+            scan = self.store.item("scans", scan_id)
+            if scan["status"] not in {"inbox", "error", "recrop"}:
+                raise ValueError("This scan is not available to ignore.")
+            with self.store.connect() as db:
+                db.execute("UPDATE scans SET status=? WHERE id=?", ("ignored_" + scan["status"], scan_id))
+            self.message = f"Ignored {scan['name']} in Step 1. Refresh to restore it if it is still in the watched folder."
+
+    def refresh_scans(self) -> dict:
+        with self.lock:
+            if not self.tasks.empty():
+                raise ValueError("Wait for queued processing and imports to finish before refreshing Step 1.")
+            inbox = Path(self.store.config()["inbox"])
+            sources = []
+            for source in sorted(inbox.iterdir()):
+                if source.is_symlink() or not source.is_file() or source.suffix.lower() not in imaging.EXTENSIONS:
+                    continue
+                stat = source.stat()
+                if not stat.st_size or time.time() - stat.st_mtime < 5:
+                    raise ValueError(f"{source.name} may still be copying. Wait until it is finished and refresh again.")
+                digest = file_hash(source)
+                after = source.stat()
+                if (stat.st_size, stat.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
+                    raise ValueError(f"{source.name} changed while refreshing. Wait until copying finishes and try again.")
+                sources.append((source, source_fingerprint(source, stat), digest))
+
+            with self.store.connect() as db:
+                scans = [dict(row) for row in db.execute("SELECT * FROM scans ORDER BY created, rowid")]
+            by_fingerprint = {scan["fingerprint"]: scan for scan in scans if scan["fingerprint"]}
+            by_name = {}
+            for scan in scans:
+                by_name.setdefault(scan["name"], []).append(scan)
+            selected = set()
+            fingerprint_updates = []
+            hashes = {}
+            added = 0
+            for source, fingerprint, digest in sources:
+                exact = by_fingerprint.get(fingerprint)
+                candidates = []
+                for scan in by_name.get(source.name, []):
+                    if scan["id"] in selected:
+                        continue
+                    original = Path(scan["original"]) if scan["original"] else None
+                    if original and original.is_file():
+                        if scan["id"] not in hashes:
+                            hashes[scan["id"]] = file_hash(original)
+                        if hashes[scan["id"]] == digest:
+                            candidates.append(scan)
+                if exact and exact not in candidates:
+                    if not exact["original"] or not Path(exact["original"]).is_file():
+                        raise ValueError(f"The saved original for {source.name} is unavailable. Restore it before refreshing.")
+                    raise ValueError(f"{source.name} changed without its file size or timestamp changing. Save it again and refresh.")
+                if candidates:
+                    def priority(scan):
+                        status = scan["status"].removeprefix("ignored_")
+                        return ({"recrop": 0, "processed": 1, "inbox": 2, "error": 3}.get(status, 4),
+                                scan["fingerprint"] != fingerprint)
+                    scan = min(candidates, key=priority)
+                    if not exact and scan["fingerprint"] != fingerprint:
+                        fingerprint_updates.append((fingerprint, scan["id"]))
+                else:
+                    scan_id = self.ingest(source, fingerprint)
+                    scan = self.store.item("scans", scan_id)
+                    scans.append(scan)
+                    by_name.setdefault(scan["name"], []).append(scan)
+                    by_fingerprint[fingerprint] = scan
+                    added += 1
+                selected.add(scan["id"])
+
+            hidden = 0
+            with self.store.connect() as db:
+                db.executemany("UPDATE scans SET fingerprint=? WHERE id=?", fingerprint_updates)
+                for scan in scans:
+                    status = scan["status"]
+                    if scan["id"] in selected and status.startswith("ignored_"):
+                        db.execute("UPDATE scans SET status=? WHERE id=?", (status.removeprefix("ignored_"), scan["id"]))
+                    elif scan["id"] not in selected and status in {"inbox", "error", "recrop"}:
+                        db.execute("UPDATE scans SET status=? WHERE id=?", ("ignored_" + status, scan["id"]))
+                        hidden += 1
+            self.message = f"Step 1 refreshed from the watched folder. Added {added} scan(s); ignored {hidden} unmatched or duplicate entry/entries. Originals and photos were kept."
+            return {"message": self.message, "added": added, "ignored": hidden}
 
     def detect(self, scan_id: str) -> dict:
         scan = self.store.item("scans", scan_id)
@@ -133,7 +233,7 @@ class Engine:
                     photo_id = uuid.uuid4().hex
                     name = f"{Path(scan['name']).stem}_{index:02}.jpg"
                     path = folder / f"{photo_id}.jpg"
-                    imaging.crop(image, region, config["margin"]).save(path, "JPEG", quality=95, subsampling=0)
+                    imaging.crop(image, region, region.get("margin", config["margin"])).save(path, "JPEG", quality=95, subsampling=0)
                     photos.append((photo_id, scan_id, name, str(path), json.dumps(info)))
                 with self.store.connect() as db:
                     db.executemany("INSERT INTO photos(id,scan_id,name,path,metadata,status) VALUES (?,?,?,?,?,'review')", photos)
@@ -171,6 +271,8 @@ class Engine:
 
     def crop_photo(self, photo_id: str, region: object):
         region = imaging.validate_regions([region])[0]
+        if "margin" in region:
+            raise ValueError("Draw the crop boundaries directly on the current photo.")
         if (region["angle"] != 0 or region["x"] - region["w"] / 2 < -1e-9
                 or region["x"] + region["w"] / 2 > 1 + 1e-9
                 or region["y"] - region["h"] / 2 < -1e-9

@@ -26,7 +26,7 @@ async function action(callback, report = notice) {
   finally { loading = false; }
 }
 function items() {
-  if (tab === 'scans') return state.scans.filter(s => s.status !== 'processed');
+  if (tab === 'scans') return state.scans.filter(s => s.status !== 'processed' && !s.status.startsWith('ignored_'));
   return state.photos.filter(p => tab === 'imported' ? p.status === 'imported' : !['imported', 'returned'].includes(p.status));
 }
 function current() { return items().find(item => item.id === selected); }
@@ -52,6 +52,7 @@ function sidebar() {
   $('empty').hidden = !!items().length;
   $('empty').textContent = tab === 'scans' ? 'Upload scans or add them to the watched folder.' : 'No photos here yet.';
   $('uploadLabel').hidden = tab !== 'scans';
+  $('refreshScans').hidden = tab !== 'scans';
   $('importAll').hidden = tab !== 'photos';
   $('importAll').disabled = photoCropping || !items().some(p => ['review', 'error'].includes(p.status));
   $('resetPhotos').hidden = tab !== 'photos';
@@ -74,7 +75,7 @@ function lockReview() {
 }
 async function refresh() {
   state = await api('/state');
-  $('scanCount').textContent = state.scans.filter(s => s.status !== 'processed').length;
+  $('scanCount').textContent = state.scans.filter(s => s.status !== 'processed' && !s.status.startsWith('ignored_')).length;
   $('photoCount').textContent = state.photos.filter(p => !['imported', 'returned'].includes(p.status)).length;
   $('importCount').textContent = state.photos.filter(p => p.status === 'imported').length;
   $('modeBadge').textContent = modeNames[state.mode];
@@ -155,6 +156,12 @@ function paint(preview = null) {
     ctx.strokeStyle = index === regionIndex ? '#ffdb75' : '#9de2b1';
     const w = region.w * canvas.width, h = region.h * canvas.height;
     ctx.strokeRect(-w / 2, -h / 2, w, h);
+    if (region.margin) {
+      const factor = 1 + 2 * region.margin;
+      ctx.setLineDash([ctx.lineWidth * 4, ctx.lineWidth * 3]);
+      ctx.strokeRect(-w * factor / 2, -h * factor / 2, w * factor, h * factor);
+      ctx.setLineDash([]);
+    }
     ctx.font = `${Math.max(canvas.width / 50, 18)}px sans-serif`;
     ctx.fillStyle = '#ffdb75';
     ctx.fillText(String(index + 1), -w / 2 + 8, -h / 2 + 28);
@@ -173,6 +180,7 @@ function drawRegions() {
     for (const [field, key] of [['rx','x'], ['ry','y'], ['rw','w'], ['rh','h'], ['ra','angle']]) {
       $(field).value = (r[key] * (key === 'angle' ? 1 : 100)).toFixed(2);
     }
+    if (!photoCropping) $('rm').value = (r.margin * 100).toFixed(3);
   }
 }
 function point(event) {
@@ -180,7 +188,11 @@ function point(event) {
   return {x: Math.max(0, Math.min(1, (event.clientX - box.left) / box.width)),
     y: Math.max(0, Math.min(1, (event.clientY - box.top) / box.height))};
 }
-function rectangle(a, b) { return {x: (a.x+b.x)/2, y: (a.y+b.y)/2, w: Math.abs(a.x-b.x), h: Math.abs(a.y-b.y), angle: 0}; }
+function rectangle(a, b) {
+  const region = {x: (a.x+b.x)/2, y: (a.y+b.y)/2, w: Math.abs(a.x-b.x), h: Math.abs(a.y-b.y), angle: 0};
+  if (!photoCropping) region.margin = state.margin;
+  return region;
+}
 $('canvas').addEventListener('pointerdown', event => {
   if (!scanImage) return;
   dragStart = point(event); $('canvas').setPointerCapture(event.pointerId);
@@ -206,19 +218,37 @@ for (const [field, key] of [['rx','x'], ['ry','y'], ['rw','w'], ['rh','h'], ['ra
     paint();
   });
 }
-$('whole').addEventListener('click', () => { regions = [{x:.5, y:.5, w:1, h:1, angle:0}]; regionIndex=0; drawRegions(); paint(); });
+$('rm').addEventListener('input', () => {
+  if (regionIndex < 0) return;
+  $('process').disabled = !$('rm').validity.valid;
+  if (!$('rm').validity.valid) return;
+  regions[regionIndex].margin = Number($('rm').value) / 100;
+  paint();
+});
+$('whole').addEventListener('click', () => { regions = [{x:.5, y:.5, w:1, h:1, angle:0, margin:state.margin}]; regionIndex=0; drawRegions(); paint(); });
 $('clear').addEventListener('click', () => { regions=[]; regionIndex=-1; drawRegions(); paint(); });
 $('removeRegion').addEventListener('click', () => { regions.splice(regionIndex, 1); regionIndex=regions.length-1; drawRegions(); paint(); });
 $('detect').addEventListener('click', () => action(async () => {
   const id = selected;
   const result = await api('/scans/' + id + '/detect', {});
   if (selected !== id) return;
-  regions = result.regions; regionIndex=0; drawRegions(); paint(); notice(`Found ${regions.length} photo(s). Check the outlines, then create crops.`);
+  regions = result.regions.map(region => ({...region, margin:state.margin})); regionIndex=0; drawRegions(); paint(); notice(`Found ${regions.length} photo(s). Check the outlines, then create crops.`);
 }));
 $('process').addEventListener('click', () => action(async () => {
-  if (!selected || !regions.length) return;
+  if (!selected || !regions.length || $('process').disabled) return;
   const result = await api('/scans/' + selected + '/process', {regions});
   notice(result.message); await refresh();
+}));
+$('ignoreScan').addEventListener('click', () => action(async () => {
+  if (!selected || !confirm('Ignore this scan in Step 1? Its original and photos are kept. Refresh Step 1 to restore it if it is still in the watched folder.')) return;
+  const result = await api('/scans/' + selected + '/ignore', {});
+  await refresh(); notice(result.message);
+}));
+$('refreshScans').addEventListener('click', () => action(async () => {
+  if (!confirm('Refresh Step 1 from the watched folder? Entries not matching a current file, including browser uploads, will be hidden. Duplicate entries with the same name and content will be ignored. Completed scans stay completed; all originals and photos are kept.')) return;
+  notice('Refreshing Step 1; checking scan contents…');
+  const result = await api('/scans/refresh', {});
+  await refresh(); notice(result.message);
 }));
 $('upload').addEventListener('change', () => action(async () => {
   for (const file of $('upload').files) {

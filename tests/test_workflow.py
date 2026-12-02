@@ -156,6 +156,76 @@ class ModeTests(Fixture):
         restarted.tick()
         self.assertEqual(len(self.store.rows("scans")), 1)
 
+    def test_refresh_reconciles_duplicate_returned_scans_without_losing_photos(self):
+        source = self.source()
+        returned_scan = self.engine.ingest(source)
+        self.engine.process(returned_scan)
+        first, second = self.store.rows("photos")
+        self.engine.return_photo(first["id"])
+        self.engine.return_photo(second["id"])
+        self.engine.tick()
+        self.engine.tick()
+        duplicate = next(s for s in self.store.rows("scans") if s["id"] != returned_scan)
+        other = self.engine.ingest(source, name="browser-only.png")
+        original = Path(self.store.item("scans", returned_scan)["original"])
+        original_bytes = original.read_bytes()
+
+        result = self.engine.refresh_scans()
+        self.assertEqual(result["added"], 0)
+        self.assertEqual(result["ignored"], 2)
+        self.assertEqual(self.store.item("scans", returned_scan)["status"], "recrop")
+        self.assertEqual(self.store.item("scans", duplicate["id"])["status"], "ignored_inbox")
+        self.assertEqual(self.store.item("scans", other)["status"], "ignored_inbox")
+        self.assertEqual(original.read_bytes(), original_bytes)
+        self.assertEqual([p["status"] for p in self.store.rows("photos")], ["returned", "returned"])
+        self.engine.tick()
+        self.engine.tick()
+        self.assertEqual(len(self.store.rows("scans")), 3)
+
+        self.engine.ignore_scan(returned_scan)
+        self.assertEqual(self.store.item("scans", returned_scan)["status"], "ignored_recrop")
+        self.engine.refresh_scans()
+        self.assertEqual(self.store.item("scans", returned_scan)["status"], "recrop")
+
+    def test_refresh_does_not_requeue_completed_scan_after_file_timestamp_changes(self):
+        source = self.source()
+        self.engine.tick()
+        self.engine.tick()
+        scan_id = self.store.rows("scans")[0]["id"]
+        self.engine.process(scan_id)
+        os.utime(source, (time.time() - 20, time.time() - 20))
+        self.engine.refresh_scans()
+        self.engine.tick()
+        self.engine.tick()
+        self.assertEqual(len(self.store.rows("scans")), 1)
+        self.assertEqual(self.store.item("scans", scan_id)["status"], "processed")
+
+    def test_refresh_rejects_queued_work_and_recent_files(self):
+        source = self.source()
+        scan_id = self.engine.ingest(source)
+        self.engine.tasks.put(("process", scan_id, None))
+        with self.assertRaisesRegex(ValueError, "queued"):
+            self.engine.refresh_scans()
+        self.engine.tasks.get_nowait()
+        os.utime(source, None)
+        with self.assertRaisesRegex(ValueError, "still be copying"):
+            self.engine.refresh_scans()
+        self.assertEqual(self.store.item("scans", scan_id)["status"], "inbox")
+
+    def test_per_photo_margins_and_default(self):
+        self.store.save_config({"margin": -.05})
+        scan_id = self.engine.ingest(self.source())
+        region = {"x": .5, "y": .5, "w": .25, "h": .25, "angle": 0}
+        self.engine.process(scan_id, [dict(region, margin=-.1), dict(region, margin=.1), region])
+        sizes = [imaging.load_image(Path(self.store.item("photos", p["id"])["path"])).size
+                 for p in self.store.rows("photos")]
+        for actual, expected in zip(sizes, ((240, 180), (360, 270), (270, 202))):
+            self.assertAlmostEqual(actual[0], expected[0], delta=1)
+            self.assertAlmostEqual(actual[1], expected[1], delta=1)
+        for invalid in (-.31, .21, True, float("nan")):
+            with self.subTest(margin=invalid), self.assertRaises(ValueError):
+                imaging.validate_regions([dict(region, margin=invalid)])
+
     def test_semi_crops_but_does_not_upload(self):
         self.store.save_config({"mode": "semi"})
         self.source()
@@ -310,6 +380,36 @@ class WebTests(Fixture):
         headers = dict(self.headers, Origin="http://other-site")
         self.assertEqual(self.client.post("/api/settings", json={}, headers=headers).status_code, 403)
         self.assertEqual(self.client.get("/health").status_code, 200)
+
+    def test_branding_assets_are_served(self):
+        page = self.client.get("/", headers=self.headers).get_data(as_text=True)
+        self.assertIn('src="/static/logo.png" alt="ImmiScan"', page)
+        self.assertIn('rel="icon" type="image/png" href="/static/favicon.png"', page)
+        for path in ("/static/logo.png", "/static/favicon.png"):
+            with self.subTest(path=path):
+                result = self.client.get(path, headers=self.headers)
+                try:
+                    self.assertEqual(result.status_code, 200)
+                    self.assertEqual(result.mimetype, "image/png")
+                    with Image.open(io.BytesIO(result.data)) as image:
+                        image.verify()
+                finally:
+                    result.close()
+
+    def test_refresh_and_ignore_scan_endpoints(self):
+        source = self.source()
+        result = self.client.post("/api/scans/refresh", json={}, headers=self.headers)
+        self.assertEqual(result.status_code, 200)
+        self.assertEqual(result.json["added"], 1)
+        scan = self.store.rows("scans")[0]
+        result = self.client.post(f"/api/scans/{scan['id']}/ignore", json={}, headers=self.headers)
+        self.assertEqual(result.status_code, 200)
+        self.assertEqual(self.store.item("scans", scan["id"])["status"], "ignored_inbox")
+        self.assertTrue(source.is_file())
+        result = self.client.post("/api/scans/refresh", json={}, headers=self.headers)
+        self.assertEqual(result.status_code, 200)
+        self.assertEqual(self.store.item("scans", scan["id"])["status"], "inbox")
+        self.assertEqual(self.client.get("/api/state", headers=self.headers).json["margin"], self.store.config()["margin"])
 
     def test_secret_is_not_returned_and_blank_keeps_it(self):
         result = self.client.post("/api/settings", json={"api_key": "private-key"}, headers=self.headers)
