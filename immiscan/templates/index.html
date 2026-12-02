@@ -10,13 +10,22 @@
 <body>
   <header>
     <div><h1>ImmiScan</h1><p>Scanned photos, sorted and imported.</p></div>
-    <span id="modeBadge" class="badge">Manual</span>
+    <div class="header-actions">
+      <span id="modeBadge" class="badge">Manual</span>
+      <button type="button" class="settings-button" data-tab="settings" aria-label="Settings" title="Settings">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M12 2h2l.6 2.2a8 8 0 0 1 1.8.8l2-1.1 1.4 1.4-1.1 2a8 8 0 0 1 .8 1.8L22 10v4l-2.2.6a8 8 0 0 1-.8 1.8l1.1 2-1.4 1.4-2-1.1a8 8 0 0 1-1.8.8L14 22h-4l-.6-2.2a8 8 0 0 1-1.8-.8l-2 1.1-1.4-1.4 1.1-2a8 8 0 0 1-.8-1.8L2 14v-4l2.2-.6a8 8 0 0 1 .8-1.8l-1.1-2 1.4-1.4 2 1.1a8 8 0 0 1 1.8-.8L10 2h2z"/>
+          <circle cx="12" cy="12" r="3"/>
+        </svg>
+      </button>
+    </div>
   </header>
   <nav aria-label="Workflow">
-    <button data-tab="scans" class="selected">Scanned / uploaded <span id="scanCount"></span></button>
-    <button data-tab="photos">Cropped &amp; rotated <span id="photoCount"></span></button>
-    <button data-tab="imported">Imported <span id="importCount"></span></button>
-    <button data-tab="settings">Settings</button>
+    <button data-tab="scans" class="selected"><span class="step-label">Step 1</span> Scanned / uploaded <span id="scanCount"></span></button>
+    <span class="step-chevron" aria-hidden="true">›</span>
+    <button data-tab="photos"><span class="step-label">Step 2</span> Cropped &amp; rotated <span id="photoCount"></span></button>
+    <span class="step-chevron" aria-hidden="true">›</span>
+    <button data-tab="imported"><span class="step-label">Step 3</span> Imported <span id="importCount"></span></button>
   </nav>
   <main>
     <div id="notice" role="status" aria-live="polite"></div>
@@ -40,6 +49,7 @@
         <div id="scanTools" class="card" hidden>
           <h2>Find your photos</h2>
           <p>Detect outlines or drag on the image to draw each photo. Select a region below to adjust it. Originals are always kept.</p>
+          <p id="recropHint" class="warning" hidden>Returned for re-cropping. Draw only the photos you want to replace; existing crops from this scan stay in their current steps.</p>
           <div class="toolbar">
             <button id="detect">Detect photos</button>
             <button id="whole" class="secondary">Use whole image</button>
@@ -66,11 +76,26 @@
           </div>
           <label class="check"><input id="approximate" type="checkbox"> Date is approximate</label>
           <p class="muted">Unknown dates can stay blank. Every import gets <strong>scanned</strong> and <strong>new</strong>. Remove new in Immich after checking faces and details.</p>
+          <div class="fine-rotation">
+            <label for="fineAngle">Rotation preview (degrees)</label>
+            <div class="toolbar">
+              <button id="rotateLeft90" type="button" class="secondary" aria-label="Rotate preview 90 degrees left">−90°</button>
+              <button id="rotateLeft45" type="button" class="secondary" aria-label="Rotate preview 45 degrees left">−45°</button>
+              <button id="fineLeft" type="button" class="secondary" aria-label="Rotate preview 1 degree left">−1°</button>
+              <input id="fineAngle" type="number" value="0" min="-180" max="180" step="0.1">
+              <button id="fineRight" type="button" class="secondary" aria-label="Rotate preview 1 degree right">+1°</button>
+              <button id="rotateRight45" type="button" class="secondary" aria-label="Rotate preview 45 degrees right">+45°</button>
+              <button id="rotateRight90" type="button" class="secondary" aria-label="Rotate preview 90 degrees right">+90°</button>
+              <button id="applyFine" type="button" class="secondary">Apply rotation</button>
+              <button id="resetFine" type="button" class="secondary">Reset preview</button>
+            </div>
+            <p class="muted">Preview only: apply or reset before saving or importing. Positive angles rotate clockwise; preview edges may be clipped.</p>
+          </div>
           <div class="toolbar">
             <button id="save" type="submit">Save &amp; next</button>
-            <button id="rotate" type="button" class="secondary">Rotate 90°</button>
             <button id="importOne" type="button">Save &amp; import</button>
             <button id="skip" type="button" class="secondary">Next</button>
+            <button id="returnPhoto" type="button" class="secondary">Return to Step 1</button>
           </div>
           <p class="muted">Tab between fields. Enter saves and advances. Partial uploads are locked; retry their import to finish tagging.</p>
         </form>
@@ -116,7 +141,11 @@
         <label>Cropped directory (inside /data)<input name="cropped" required></label>
       </div>
       <p class="muted">These are paths inside the container. Host NAS paths are mapped in Compose. Folder changes affect new files only; existing files are not moved. Keep /data backed up, including its private database and saved API key.</p>
-      <div class="toolbar"><button type="submit">Save settings</button><button type="button" id="test" class="secondary">Test saved connection</button></div>
+      <div class="toolbar">
+        <button type="submit">Save settings</button>
+        <button type="button" id="test" class="secondary">Test saved connection</button>
+        <span id="settingsNotice" role="status" aria-live="polite"></span>
+      </div>
     </form>
   </main>
   <footer>ImmiScan · Originals preserved. Memories rediscovered.</footer>

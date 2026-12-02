@@ -90,3 +90,18 @@ def crop(image: Image.Image, region: dict[str, float], margin: float, rotation: 
     transform = cv2.getPerspectiveTransform(points.astype(np.float32), destination)
     result = cv2.warpPerspective(np.asarray(image), transform, (round(w), round(h)), borderMode=cv2.BORDER_REPLICATE)
     return Image.fromarray(result).rotate(-rotation, expand=True)
+
+
+def rotate_fine(image: Image.Image, degrees: float) -> Image.Image:
+    width, height = image.size
+    radians = math.radians(degrees)
+    new_width = math.ceil(abs(width * math.cos(radians)) + abs(height * math.sin(radians)))
+    new_height = math.ceil(abs(height * math.cos(radians)) + abs(width * math.sin(radians)))
+    if new_width * new_height > Image.MAX_IMAGE_PIXELS:
+        raise ValueError("Rotated photo would exceed the 60-million-pixel limit.")
+    matrix = cv2.getRotationMatrix2D((width / 2, height / 2), -degrees, 1)
+    matrix[0, 2] += (new_width - width) / 2
+    matrix[1, 2] += (new_height - height) / 2
+    result = cv2.warpAffine(np.asarray(image), matrix, (new_width, new_height),
+                            flags=cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE)
+    return Image.fromarray(result)

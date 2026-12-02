@@ -142,7 +142,7 @@ def create_app(root: Path, input_root: Path, password: str) -> Flask:
         if regions is not None:
             regions = imaging.validate_regions(regions)
         scan = store.item("scans", scan_id)
-        if scan["status"] not in {"inbox", "error"} or not scan["original"]:
+        if scan["status"] not in {"inbox", "error", "recrop"} or not scan["original"]:
             raise ValueError("This scan is not available for processing.")
         engine.tasks.put(("process", scan_id, regions))
         return jsonify(message="Processing queued.")
@@ -154,14 +154,20 @@ def create_app(root: Path, input_root: Path, password: str) -> Flask:
 
     @app.post("/api/photos/<photo_id>/rotate")
     def rotate_photo(photo_id):
-        engine.rotate_photo(photo_id)
-        return jsonify(message="Rotated clockwise.")
+        data = body()
+        engine.rotate_photo(photo_id, data.get("degrees", 90))
+        return jsonify(message="Rotation applied.")
+
+    @app.post("/api/photos/<photo_id>/return")
+    def return_photo(photo_id):
+        scan_id = engine.return_photo(photo_id)
+        return jsonify(message="Returned to Step 1 for re-cropping.", scan_id=scan_id)
 
     @app.post("/api/photos/<photo_id>/import")
     def import_photo(photo_id):
         photo = store.item("photos", photo_id)
-        if photo["status"] == "imported":
-            raise ValueError("This photo is already imported.")
+        if photo["status"] not in {"review", "error"}:
+            raise ValueError("This photo is not available for import.")
         engine.tasks.put(("import", photo_id, None))
         return jsonify(message="Import queued.")
 

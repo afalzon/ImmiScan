@@ -25,10 +25,17 @@ waiting scans and photos. It does not retry failed items indefinitely.
 - **Scanned / uploaded** — watched-folder scans and browser uploads, with a
   multi-region crop editor. Drag a rectangle for each photo, or detect
   outlines. Adjust the centre, dimensions and deskew angle numerically.
-- **Cropped & rotated** — review the results, rotate by 90°, enter dates and
-  tags, save with Enter, or import. The queue survives restarts.
+- **Cropped & rotated** — review the results, preview and apply rotations
+  using 90°, 45°, or 1° buttons or enter an angle in 0.1° increments, enter dates and
+  tags, save with Enter, or import. Use **Return to Step 1** to remove a
+  selected unimported photo from this queue and re-crop its original scan.
+  Other photos from that scan remain unchanged. The returned crop and its
+  saved details are retained on disk, but its details are not transferred to
+  new crops. Returned scans wait for manual re-cropping in every mode; draw
+  only the regions you want to replace to avoid duplicates. Uploaded or
+  partially uploaded photos cannot be returned. The queue survives restarts.
 - **Imported** — local history, retained cropped photos and review details.
-- **Settings** — processing mode, backing colour/tolerance, per-photo
+- **Settings** (gear in the header) — processing mode, backing colour/tolerance, per-photo
   margin, minimum area, directories, defaults and Immich connection.
 
 Multiple separate photos per scan are supported. Coloured backing sheets

@@ -1,6 +1,7 @@
 import hashlib
 import json
 import logging
+import math
 import os
 import queue
 import shutil
@@ -116,7 +117,7 @@ class Engine:
     def process(self, scan_id: str, regions=None):
         with self.lock:
             scan = self.store.item("scans", scan_id)
-            if scan["status"] not in {"inbox", "error"} or not scan["original"]:
+            if scan["status"] not in {"inbox", "error", "recrop"} or not scan["original"]:
                 raise ValueError("This scan cannot be processed again. Its existing photos are in Cropped & rotated.")
             with self.store.connect() as db:
                 db.execute("UPDATE scans SET status='processing', error='' WHERE id=?", (scan_id,))
@@ -146,26 +147,49 @@ class Engine:
         info = metadata(data)
         with self.lock:
             photo = self.store.item("photos", photo_id)
-            if photo["status"] == "imported" or photo["asset_id"]:
+            if photo["status"] not in {"review", "error"} or photo["asset_id"]:
                 raise ValueError("This photo is already uploaded. Retry failed tags or edit it in Immich.")
             with self.store.connect() as db:
                 db.execute("UPDATE photos SET metadata=?, status='review', error='' WHERE id=?", (json.dumps(info), photo_id))
 
-    def rotate_photo(self, photo_id: str):
+    def rotate_photo(self, photo_id: str, degrees: float = 90):
+        if (isinstance(degrees, bool) or not isinstance(degrees, (int, float))
+                or not math.isfinite(degrees) or not -180 <= degrees <= 180):
+            raise ValueError("Rotation must be between -180 and 180 degrees.")
         with self.lock:
             photo = self.store.item("photos", photo_id)
-            if photo["status"] == "imported" or photo["asset_id"]:
+            if photo["status"] not in {"review", "error"} or photo["asset_id"]:
                 raise ValueError("This photo is already uploaded. Rotate it in Immich.")
+            if degrees == 0:
+                return
             path = Path(photo["path"])
             temp = path.with_suffix(".tmp.jpg")
-            imaging.load_image(path).rotate(-90, expand=True).save(temp, "JPEG", quality=95, subsampling=0)
+            image = imaging.load_image(path)
+            rotated = image.rotate(-degrees, expand=True) if degrees % 90 == 0 else imaging.rotate_fine(image, degrees)
+            rotated.save(temp, "JPEG", quality=95, subsampling=0)
             os.replace(temp, path)
+
+    def return_photo(self, photo_id: str) -> str:
+        with self.lock:
+            photo = self.store.item("photos", photo_id)
+            if photo["status"] not in {"review", "error"} or photo["asset_id"]:
+                raise ValueError("An uploaded or importing photo cannot be returned. Check it in Immich.")
+            scan = self.store.item("scans", photo["scan_id"])
+            if not scan["original"] or not Path(scan["original"]).is_file():
+                raise ValueError("The original scan is unavailable; the cropped photo has not been removed.")
+            with self.store.connect() as db:
+                db.execute("UPDATE photos SET status='returned', error='' WHERE id=?", (photo_id,))
+                db.execute("UPDATE scans SET status='recrop', error='' WHERE id=?", (photo["scan_id"],))
+            self.message = f"Returned {photo['name']} to Step 1 for re-cropping."
+            return photo["scan_id"]
 
     def import_photo(self, photo_id: str):
         with self.lock:
             photo = self.store.item("photos", photo_id)
             if photo["status"] == "imported":
                 return
+            if photo["status"] == "returned":
+                raise ValueError("This photo was returned for re-cropping and cannot be imported.")
             with self.store.connect() as db:
                 db.execute("UPDATE photos SET status='importing', error='' WHERE id=?", (photo_id,))
             client = None

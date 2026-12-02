@@ -16,16 +16,17 @@ async function api(path, body) {
 }
 
 function notice(text) { $('notice').textContent = text; }
-async function action(callback) {
+function settingsNotice(text) { $('settingsNotice').textContent = text; }
+async function action(callback, report = notice) {
   if (loading) return;
   loading = true;
   try { await callback(); }
-  catch (error) { notice(error.message); }
+  catch (error) { report(error.message); }
   finally { loading = false; }
 }
 function items() {
   if (tab === 'scans') return state.scans.filter(s => s.status !== 'processed');
-  return state.photos.filter(p => tab === 'imported' ? p.status === 'imported' : p.status !== 'imported');
+  return state.photos.filter(p => tab === 'imported' ? p.status === 'imported' : !['imported', 'returned'].includes(p.status));
 }
 function current() { return items().find(item => item.id === selected); }
 function button(text, callback, className = '') {
@@ -39,7 +40,7 @@ function sidebar() {
   for (const item of items()) {
     const element = button(item.name, () => choose(item.id), 'item' + (item.id === selected ? ' selected' : ''));
     const status = document.createElement('small');
-    status.textContent = item.status;
+    status.textContent = item.status === 'recrop' ? 'returned for re-cropping' : item.status;
     element.append(status);
     if (item.error) {
       const error = document.createElement('small'); error.className = 'error'; error.textContent = item.error;
@@ -56,14 +57,20 @@ function sidebar() {
 function lockReview() {
   const item = current();
   const locked = !item || item.status === 'importing' || !!item.asset_id || state.mode === 'automatic';
-  for (const id of ['date', 'tags', 'approximate', 'save', 'rotate']) $(id).disabled = locked;
-  $('importOne').disabled = !item || item.status === 'importing' || state.mode === 'automatic';
+  const pendingRotation = !$('fineAngle').validity.valid || $('fineAngle').value === '' || Number($('fineAngle').value) !== 0;
+  for (const id of ['date', 'tags', 'approximate', 'fineAngle', 'fineLeft', 'fineRight',
+    'rotateLeft45', 'rotateLeft90', 'rotateRight45', 'rotateRight90']) $(id).disabled = locked;
+  $('save').disabled = locked || pendingRotation;
+  $('applyFine').disabled = locked || !$('fineAngle').validity.valid || $('fineAngle').value === '' || Number($('fineAngle').value) === 0;
+  $('resetFine').disabled = locked || !pendingRotation;
+  $('importOne').disabled = !item || item.status === 'importing' || state.mode === 'automatic' || pendingRotation;
+  $('returnPhoto').disabled = !item || !['review', 'error'].includes(item.status) || !!item.asset_id;
   $('importOne').textContent = item?.asset_id ? 'Retry import / tags' : 'Save & import';
 }
 async function refresh() {
   state = await api('/state');
   $('scanCount').textContent = state.scans.filter(s => s.status !== 'processed').length;
-  $('photoCount').textContent = state.photos.filter(p => p.status !== 'imported').length;
+  $('photoCount').textContent = state.photos.filter(p => !['imported', 'returned'].includes(p.status)).length;
   $('importCount').textContent = state.photos.filter(p => p.status === 'imported').length;
   $('modeBadge').textContent = modeNames[state.mode];
   $('activity').textContent = state.active ? 'Working — ' + state.active.split(':')[0] : 'Ready';
@@ -76,6 +83,7 @@ async function refresh() {
 }
 function choose(id) {
   selected = id; regions = []; regionIndex = -1; scanImage = null;
+  $('fineAngle').value = '0'; $('photo').style.transform = '';
   sidebar(); drawRegions();
   const item = current();
   $('selectedName').textContent = item ? item.name : '';
@@ -83,6 +91,7 @@ function choose(id) {
   $('canvas').hidden = !item || tab !== 'scans';
   $('photo').hidden = !item || tab === 'scans';
   $('scanTools').hidden = !item || tab !== 'scans';
+  $('recropHint').hidden = !item || tab !== 'scans' || item.status !== 'recrop';
   $('review').hidden = !item || tab !== 'photos';
   $('importedInfo').hidden = !item || tab !== 'imported';
   if (!item) return;
@@ -112,13 +121,18 @@ function choose(id) {
 }
 function switchTab(next) {
   tab = next; selected = null;
-  for (const element of document.querySelectorAll('nav button')) element.classList.toggle('selected', element.dataset.tab === next);
+  for (const element of document.querySelectorAll('[data-tab]')) {
+    const active = element.dataset.tab === next;
+    element.classList.toggle('selected', active);
+    if (active) element.setAttribute('aria-current', 'page');
+    else element.removeAttribute('aria-current');
+  }
   $('settings').hidden = tab !== 'settings';
   $('workspace').hidden = tab === 'settings';
   if (tab === 'settings') action(loadSettings);
   else choose(null);
 }
-for (const element of document.querySelectorAll('nav button')) element.addEventListener('click', () => switchTab(element.dataset.tab));
+for (const element of document.querySelectorAll('[data-tab]')) element.addEventListener('click', () => switchTab(element.dataset.tab));
 
 function paint(preview = null) {
   const canvas = $('canvas'), ctx = canvas.getContext('2d');
@@ -210,16 +224,48 @@ function nextPhoto() {
 $('review').addEventListener('submit', event => {
   event.preventDefault();
   action(async () => {
+    if ($('save').disabled) return;
     const result = await api('/photos/' + selected + '/save', reviewData());
     notice(result.message); await refresh(); nextPhoto(); $('date').focus();
   });
 });
 $('skip').addEventListener('click', nextPhoto);
-$('rotate').addEventListener('click', () => action(async () => {
-  const id = selected, data = reviewData();
-  await api('/photos/' + id + '/rotate', {});
+$('returnPhoto').addEventListener('click', () => action(async () => {
+  if (!current() || !confirm('Return this photo to Step 1 for re-cropping? Its review details will not be transferred to the new crop. Other photos from the scan will stay as they are.')) return;
+  const result = await api('/photos/' + selected + '/return', {});
+  await refresh();
+  switchTab('scans');
+  choose(result.scan_id);
+  notice(result.message);
+}));
+function previewFineRotation() {
+  const input = $('fineAngle');
+  const angle = input.value !== '' && input.validity.valid ? Number(input.value) : 0;
+  $('photo').style.transform = angle ? `rotate(${angle}deg) scale(0.8)` : '';
+  lockReview();
+}
+$('fineAngle').addEventListener('input', previewFineRotation);
+for (const [id, delta] of [['rotateLeft90', -90], ['rotateLeft45', -45], ['fineLeft', -1],
+  ['fineRight', 1], ['rotateRight45', 45], ['rotateRight90', 90]]) {
+  $(id).addEventListener('click', () => {
+    const angle = Number($('fineAngle').value) || 0;
+    const tenths = Math.round((angle + delta) * 10);
+    $('fineAngle').value = (((tenths + 1800) % 3600 + 3600) % 3600 - 1800) / 10;
+    previewFineRotation();
+  });
+}
+$('resetFine').addEventListener('click', () => {
+  $('fineAngle').value = '0';
+  previewFineRotation();
+});
+$('applyFine').addEventListener('click', () => action(async () => {
+  const id = selected;
+  const result = await api('/photos/' + id + '/rotate', {degrees: Number($('fineAngle').value)});
+  if (selected !== id || tab !== 'photos') return;
+  $('fineAngle').value = '0';
+  previewFineRotation();
   $('photo').src = '/api/image/photos/' + id + '?v=' + Date.now();
-  $('date').value=data.date; $('tags').value=data.tags; $('approximate').checked=data.approximate;
+  notice(result.message);
 }));
 $('importOne').addEventListener('click', () => action(async () => {
   if (!current().asset_id) await api('/photos/' + selected + '/save', reviewData());
@@ -247,6 +293,7 @@ $('settings').addEventListener('submit', event => {
   event.preventDefault();
   action(async () => {
     if (!settingsLoaded) return;
+    settingsNotice('');
     const data = {};
     for (const input of $('settings').elements) {
       if (!input.name) continue;
@@ -254,9 +301,13 @@ $('settings').addEventListener('submit', event => {
     }
     data.margin /= 100; data.min_photo_area /= 100;
     if (data.mode === 'automatic' && !confirm('Fully automatic mode will crop and import existing waiting items too. Continue?')) return;
-    await api('/settings', data); await loadSettings(); await refresh(); notice('Settings saved.');
-  });
+    await api('/settings', data); await loadSettings(); await refresh(); settingsNotice('Settings saved.');
+  }, settingsNotice);
 });
-$('test').addEventListener('click', () => action(async () => { const result = await api('/test-connection', {}); notice(result.message + ' Version: ' + result.version); }));
+$('test').addEventListener('click', () => action(async () => {
+  settingsNotice('');
+  const result = await api('/test-connection', {});
+  settingsNotice(result.message + ' Version: ' + result.version);
+}, settingsNotice));
 refresh().catch(error => notice(error.message));
 setInterval(() => { if (!loading) refresh().catch(error => notice(error.message)); }, 3000);

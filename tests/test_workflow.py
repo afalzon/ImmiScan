@@ -84,6 +84,63 @@ class ImageTests(Fixture):
 
 
 class ModeTests(Fixture):
+    def test_returned_photo_preserves_other_crops_and_waits_in_semi_mode(self):
+        scan_id = self.engine.ingest(self.source())
+        self.engine.process(scan_id)
+        first, second = self.store.rows("photos")
+        self.engine.update_photo(first["id"], {"date": "1975", "tags": "family"})
+        first_path = Path(self.store.item("photos", first["id"])["path"])
+        original_path = Path(self.store.item("scans", scan_id)["original"])
+        first_bytes, original_bytes = first_path.read_bytes(), original_path.read_bytes()
+
+        self.assertEqual(self.engine.return_photo(first["id"]), scan_id)
+        self.assertEqual(self.store.item("scans", scan_id)["status"], "recrop")
+        self.assertEqual(self.store.item("photos", first["id"])["status"], "returned")
+        self.assertEqual(self.store.item("photos", second["id"])["status"], "review")
+        self.assertEqual(first_path.read_bytes(), first_bytes)
+        self.assertEqual(original_path.read_bytes(), original_bytes)
+        self.assertEqual(json.loads(self.store.item("photos", first["id"])["metadata"])["date"], "1975")
+
+        self.store.save_config({"mode": "semi", "watch_enabled": False})
+        restarted = Engine(Store(self.store.root, self.inbox))
+        restarted.tick()
+        self.assertEqual(self.store.item("scans", scan_id)["status"], "recrop")
+        with self.assertRaisesRegex(ValueError, "returned"):
+            restarted.import_photo(first["id"])
+        restarted.process(scan_id, [{"x": .23, "y": .3, "w": .3, "h": .4, "angle": 0}])
+        photos = self.store.rows("photos")
+        self.assertEqual([p["status"] for p in photos].count("review"), 2)
+        self.assertEqual(self.store.item("photos", second["id"])["status"], "review")
+        self.assertEqual(self.store.item("scans", scan_id)["status"], "processed")
+
+    def test_return_rejects_uploaded_and_missing_original_without_changing_queue(self):
+        scan_id = self.engine.ingest(self.source())
+        self.engine.process(scan_id)
+        first, second = self.store.rows("photos")
+        with self.store.connect() as db:
+            db.execute("UPDATE photos SET status='error', asset_id='uploaded' WHERE id=?", (first["id"],))
+        with self.assertRaisesRegex(ValueError, "uploaded"):
+            self.engine.return_photo(first["id"])
+        Path(self.store.item("scans", scan_id)["original"]).unlink()
+        with self.assertRaisesRegex(ValueError, "original scan is unavailable"):
+            self.engine.return_photo(second["id"])
+        self.assertEqual(self.store.item("scans", scan_id)["status"], "processed")
+        self.assertEqual(self.store.item("photos", second["id"])["status"], "review")
+
+    def test_returned_scan_waits_in_fully_automatic_mode(self):
+        scan_id = self.engine.ingest(self.source())
+        self.engine.process(scan_id)
+        first, second = self.store.rows("photos")
+        with self.store.connect() as db:
+            db.execute("UPDATE photos SET status='imported', asset_id='uploaded' WHERE id=?", (second["id"],))
+        self.engine.return_photo(first["id"])
+        self.store.save_config({"mode": "automatic", "watch_enabled": False,
+                                "server_url": "http://localhost:1", "api_key": "test-key"})
+        self.engine.tick()
+        self.assertEqual(self.store.item("scans", scan_id)["status"], "recrop")
+        self.assertEqual(self.store.item("photos", second["id"])["status"], "imported")
+        self.assertEqual(len(self.store.rows("photos")), 2)
+
     def test_manual_waits_and_watcher_does_not_duplicate_on_restart(self):
         source = self.source()
         original = source.read_bytes()
@@ -283,6 +340,80 @@ class WebTests(Fixture):
         self.app.extensions["engine"].tick()
         restarted = Store(self.store.root, self.inbox)
         self.assertEqual(len(restarted.rows("photos")), 2)
+
+    def test_return_endpoint_and_recrop_processing(self):
+        engine = self.app.extensions["engine"]
+        scan_id = engine.ingest(self.source())
+        engine.process(scan_id)
+        photo = self.store.rows("photos")[0]
+        result = self.client.post(f"/api/photos/{photo['id']}/return", json={}, headers=self.headers)
+        self.assertEqual(result.status_code, 200)
+        self.assertEqual(result.json["scan_id"], scan_id)
+        result = self.client.post(f"/api/photos/{photo['id']}/import", json={}, headers=self.headers)
+        self.assertEqual(result.status_code, 400)
+        result = self.client.post(f"/api/scans/{scan_id}/process", json={
+            "regions": [{"x": .5, "y": .5, "w": .5, "h": .5, "angle": 0}]
+        }, headers=self.headers)
+        self.assertEqual(result.status_code, 200)
+        engine.tick()
+        self.assertEqual(self.store.item("scans", scan_id)["status"], "processed")
+        self.assertEqual(len([p for p in self.store.rows("photos") if p["status"] == "review"]), 2)
+
+    def test_fine_rotation_validates_and_preserves_photo_state(self):
+        engine = self.app.extensions["engine"]
+        scan_id = engine.ingest(self.source())
+        engine.process(scan_id)
+        photo = self.store.rows("photos")[0]
+        path = Path(self.store.item("photos", photo["id"])["path"])
+        original_size = imaging.load_image(path).size
+        url = f"/api/photos/{photo['id']}/rotate"
+
+        for invalid in ("1", True, 181, -181):
+            with self.subTest(degrees=invalid):
+                result = self.client.post(url, json={"degrees": invalid}, headers=self.headers)
+                self.assertEqual(result.status_code, 400)
+                self.assertEqual(imaging.load_image(path).size, original_size)
+        result = self.client.post(url, json={"degrees": -1.5}, headers=self.headers)
+        self.assertEqual(result.status_code, 200)
+        rotated_size = imaging.load_image(path).size
+        self.assertGreater(rotated_size[0], original_size[0])
+        self.assertGreater(rotated_size[1], original_size[1])
+        self.assertEqual(self.store.item("photos", photo["id"])["status"], "review")
+        result = self.client.post(url, json={}, headers=self.headers)
+        self.assertEqual(result.status_code, 200)
+        self.assertEqual(imaging.load_image(path).size, tuple(reversed(rotated_size)))
+        with self.store.connect() as db:
+            db.execute("UPDATE photos SET status='imported', asset_id='uploaded' WHERE id=?", (photo["id"],))
+        self.assertEqual(self.client.post(url, json={"degrees": 1}, headers=self.headers).status_code, 400)
+
+    def test_large_rotation_buttons_apply_in_both_directions(self):
+        engine = self.app.extensions["engine"]
+        scan_id = engine.ingest(self.source())
+        engine.process(scan_id)
+        photo = self.store.rows("photos")[0]
+        path = Path(self.store.item("photos", photo["id"])["path"])
+        url = f"/api/photos/{photo['id']}/rotate"
+        image = Image.new("RGB", (120, 80), "blue")
+        ImageDraw.Draw(image).rectangle((0, 0, 25, 25), fill="red")
+
+        for degrees, red_position in ((-90, (10, 110)), (90, (70, 10)), (-180, (110, 70)), (180, (110, 70))):
+            with self.subTest(degrees=degrees):
+                image.save(path, "JPEG", quality=95)
+                result = self.client.post(url, json={"degrees": degrees}, headers=self.headers)
+                self.assertEqual(result.status_code, 200)
+                rotated = imaging.load_image(path)
+                self.assertEqual(rotated.size, (80, 120) if abs(degrees) == 90 else (120, 80))
+                red, _, blue = rotated.getpixel(red_position)
+                self.assertGreater(red, blue)
+
+        for degrees in (-135, -45, 45, 135):
+            with self.subTest(degrees=degrees):
+                image.save(path, "JPEG", quality=95)
+                result = self.client.post(url, json={"degrees": degrees}, headers=self.headers)
+                self.assertEqual(result.status_code, 200)
+                rotated = imaging.load_image(path)
+                self.assertGreater(rotated.width, image.width)
+                self.assertGreater(rotated.height, image.height)
 
 
 if __name__ == "__main__":
