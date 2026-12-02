@@ -10,7 +10,7 @@
 </head>
 <body data-profile="{{ profile_id }}" data-admin="{{ 'true' if is_admin else 'false' }}">
   <header>
-    <div class="brand"><h1><img src="/static/logo.png" alt="ImmiScan"></h1><p>Scanned photos, sorted and imported.</p></div>
+    <div class="brand"><h1><img src="/static/logo.png" alt="ImmiScan"></h1><p>Scanned photos, sorted and imported.</p><p>Version {{ app_version }}</p></div>
     <div class="header-actions">
       <label id="profileControl" class="mode-control" {% if not is_admin %}hidden{% endif %}>Profile
         <select id="profileSelect" aria-label="Active profile"><option value="{{ profile_id }}">{{ profile_name }}</option></select>

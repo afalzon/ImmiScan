@@ -16,7 +16,7 @@ from werkzeug.exceptions import HTTPException
 from werkzeug.local import LocalProxy
 from werkzeug.utils import secure_filename
 
-from . import imaging
+from . import __version__, imaging
 from .engine import HANDLED
 from .immich import Immich
 from .profiles import Profiles
@@ -26,6 +26,7 @@ def create_app(root: Path, input_root: Path, password: str) -> Flask:
     if not password or password == "replace-with-a-long-random-password":
         raise ValueError("Set a strong IMMISCAN_PASSWORD before starting ImmiScan.")
     app = Flask(__name__)
+    app.jinja_env.globals["app_version"] = __version__
     app.config["MAX_CONTENT_LENGTH"] = 100 * 1024 * 1024
     app.config.update(SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SAMESITE="Strict",
                       SESSION_COOKIE_SECURE=os.environ.get("IMMISCAN_SECURE_COOKIE") == "1",

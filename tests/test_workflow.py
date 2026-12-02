@@ -11,6 +11,7 @@ from unittest.mock import patch
 
 from PIL import Image, ImageDraw
 
+from immiscan import __version__
 from immiscan import imaging
 from immiscan.engine import Engine
 from immiscan.immich import ImportFailure, prepare_upload
@@ -582,6 +583,9 @@ class WebTests(Fixture):
 
     def test_branding_assets_are_served(self):
         page = self.client.get("/", headers=self.headers).get_data(as_text=True)
+        self.assertIn(f"Version {__version__}", page)
+        login_page = self.app.test_client().get("/").get_data(as_text=True)
+        self.assertIn(f"Version {__version__}", login_page)
         self.assertIn('src="/static/logo.png" alt="ImmiScan"', page)
         self.assertIn('rel="icon" type="image/png" href="/static/favicon.png"', page)
         for path in ("/static/logo.png", "/static/favicon.png"):

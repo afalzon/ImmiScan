@@ -129,8 +129,15 @@ Open `http://localhost:8088` on the Docker host and sign in. The administrator
 username is **admin** and its password is `IMMISCAN_PASSWORD` from `.env`.
 This is separate from Immich. Existing scans and settings remain in the admin
 profile after upgrading.
+The installed version appears beneath the logo on both the sign-in and main
+pages. Rebuild and recreate the container to deploy a newer version.
 
 ### Profiles and user accounts
+
+Sign in as **admin**, then click **Profiles** in the header to create profiles
+and manage users. Use the **Profile** dropdown to select an open profile;
+the **Settings** gear edits that selected profile's settings and Immich API key.
+Protected users see only their own settings, not the admin's profile controls.
 
 The admin can create **open profiles**, which only the admin can select, and
 **users**, who sign in with their own username and password. Each has a
