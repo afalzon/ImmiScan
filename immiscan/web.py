@@ -76,6 +76,16 @@ def create_app(root: Path, input_root: Path, password: str) -> Flask:
         return jsonify(scans=store.rows("scans"), photos=store.rows("photos"),
                        active=engine.active, message=engine.message, mode=config["mode"], margin=config["margin"])
 
+    @app.post("/api/mode")
+    def set_mode():
+        mode = body().get("mode")
+        if not isinstance(mode, str):
+            raise ValueError("Choose manual, semi or automatic mode.")
+        with engine.lock:
+            store.save_config({"mode": mode})
+            engine.message = "Processing mode changed."
+        return jsonify(message=engine.message, mode=mode)
+
     @app.get("/api/settings")
     def settings():
         return jsonify(store.config(public=True))
@@ -182,6 +192,11 @@ def create_app(root: Path, input_root: Path, password: str) -> Flask:
     def return_photo(photo_id):
         scan_id = engine.return_photo(photo_id)
         return jsonify(message="Returned to Step 1 for re-cropping.", scan_id=scan_id)
+
+    @app.post("/api/photos/<photo_id>/remove")
+    def remove_photo(photo_id):
+        engine.remove_photo(photo_id)
+        return jsonify(message=engine.message)
 
     @app.post("/api/photos/<photo_id>/import")
     def import_photo(photo_id):

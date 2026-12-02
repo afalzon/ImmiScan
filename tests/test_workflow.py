@@ -8,6 +8,7 @@ import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from unittest.mock import patch
 
 from PIL import Image, ImageDraw
 
@@ -47,6 +48,14 @@ class Fixture(unittest.TestCase):
 
 
 class ImageTests(Fixture):
+    def test_white_percentage_counts_all_channels_and_exact_pixels(self):
+        image = Image.new("RGB", (10, 10), (245, 245, 245))
+        image.putpixel((0, 0), (244, 255, 255))
+        image.putpixel((1, 0), (255, 244, 255))
+        self.assertEqual(imaging.white_pixel_percent(image), 98)
+        image.putpixel((2, 0), (255, 255, 244))
+        self.assertEqual(imaging.white_pixel_percent(image), 97)
+
     def test_detects_two_photos_and_margin_is_per_photo(self):
         image = scan_image()
         regions = imaging.detect(image, self.store.config())
@@ -84,7 +93,65 @@ class ImageTests(Fixture):
 
 
 class ModeTests(Fixture):
-    def test_returned_photo_preserves_other_crops_and_waits_in_semi_mode(self):
+    def test_blank_filter_legacy_settings_and_validation(self):
+        config = self.store.config()
+        del config["blank_filter_enabled"]
+        del config["blank_white_percent"]
+        with self.store.connect() as db:
+            db.execute("UPDATE config SET value=? WHERE id=1", (json.dumps(config),))
+        self.assertFalse(self.store.config()["blank_filter_enabled"])
+        self.assertEqual(self.store.config()["blank_white_percent"], 98)
+        for value in (0, 101, True, float("nan")):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                self.store.save_config({"blank_white_percent": value})
+        with self.assertRaises(ValueError):
+            self.store.save_config({"blank_filter_enabled": "true"})
+
+    def test_blank_filter_applies_to_manual_and_detected_crops(self):
+        path = self.inbox / "mixed.png"
+        image = Image.new("RGB", (400, 200), "white")
+        ImageDraw.Draw(image).rectangle((200, 0, 399, 199), fill="blue")
+        image.save(path)
+        regions = [{"x": .25, "y": .5, "w": .4, "h": .8, "angle": 0, "margin": 0},
+                   {"x": .75, "y": .5, "w": .4, "h": .8, "angle": 0, "margin": 0}]
+        scan_id = self.engine.ingest(path)
+        self.engine.process(scan_id, regions)
+        self.assertEqual(len(self.store.rows("photos")), 2)
+
+        self.store.save_config({"blank_filter_enabled": True, "blank_white_percent": 98})
+        for detected in (False, True):
+            with self.subTest(detected=detected):
+                scan_id = self.engine.ingest(path)
+                with patch("immiscan.imaging.detect", return_value=regions):
+                    self.engine.process(scan_id, None if detected else regions)
+                photos = [p for p in self.store.rows("photos") if p["scan_id"] == scan_id]
+                self.assertEqual(len(photos), 1)
+                self.assertEqual(photos[0]["name"], "mixed_02.jpg")
+                self.assertIn("Skipped 1", self.engine.message)
+                self.assertEqual(self.store.item("scans", scan_id)["status"], "processed")
+
+    def test_blank_filter_threshold_and_all_blank_error(self):
+        path = self.inbox / "blank.png"
+        Image.new("RGB", (100, 100), "white").save(path)
+        self.store.save_config({"blank_filter_enabled": True, "blank_white_percent": 98})
+        region = {"x": .5, "y": .5, "w": 1, "h": 1, "angle": 0}
+        threshold = Image.new("RGB", (10, 10), "white")
+        threshold.putpixel((0, 0), (0, 0, 0))
+        threshold.putpixel((1, 0), (0, 0, 0))
+        scan_id = self.engine.ingest(path)
+        with patch("immiscan.imaging.crop", return_value=threshold):
+            with self.assertRaisesRegex(ValueError, "All 1 crop"):
+                self.engine.process(scan_id, [region])
+        self.assertEqual(self.store.item("scans", scan_id)["status"], "error")
+        self.assertIn("filtered as blank", self.store.item("scans", scan_id)["error"])
+        self.assertTrue(Path(self.store.item("scans", scan_id)["original"]).is_file())
+        self.assertEqual(self.store.rows("photos"), [])
+        threshold.putpixel((2, 0), (0, 0, 0))
+        with patch("immiscan.imaging.crop", return_value=threshold):
+            self.engine.process(scan_id, [region])
+        self.assertEqual(len(self.store.rows("photos")), 1)
+
+    def test_returned_photo_reprocesses_whole_scan_in_semi_mode(self):
         scan_id = self.engine.ingest(self.source())
         self.engine.process(scan_id)
         first, second = self.store.rows("photos")
@@ -104,14 +171,42 @@ class ModeTests(Fixture):
         self.store.save_config({"mode": "semi", "watch_enabled": False})
         restarted = Engine(Store(self.store.root, self.inbox))
         restarted.tick()
-        self.assertEqual(self.store.item("scans", scan_id)["status"], "recrop")
+        self.assertEqual(self.store.item("scans", scan_id)["status"], "processed")
         with self.assertRaisesRegex(ValueError, "returned"):
             restarted.import_photo(first["id"])
-        restarted.process(scan_id, [{"x": .23, "y": .3, "w": .3, "h": .4, "angle": 0}])
         photos = self.store.rows("photos")
-        self.assertEqual([p["status"] for p in photos].count("review"), 2)
+        self.assertEqual([p["status"] for p in photos].count("review"), 3)
         self.assertEqual(self.store.item("photos", second["id"])["status"], "review")
+
+    def test_manual_mode_waits_after_restart_and_allows_manual_crop(self):
+        scan_id = self.engine.ingest(self.source())
+        self.engine.process(scan_id)
+        first, _ = self.store.rows("photos")
+        self.engine.return_photo(first["id"])
+        self.store.save_config({"mode": "manual", "watch_enabled": False})
+        restarted = Engine(Store(self.store.root, self.inbox))
+        restarted.tick()
+        self.assertEqual(self.store.item("scans", scan_id)["status"], "recrop")
+        region = {"x": .23, "y": .3, "w": .3, "h": .4, "angle": 0}
+        restarted.tasks.put(("process", scan_id, [region]))
+        restarted.tick()
         self.assertEqual(self.store.item("scans", scan_id)["status"], "processed")
+        self.assertEqual([p["status"] for p in self.store.rows("photos")].count("review"), 2)
+
+    def test_switch_to_semi_processes_new_and_returned_scans(self):
+        first_id = self.engine.ingest(self.source())
+        self.engine.process(first_id)
+        self.engine.return_photo(self.store.rows("photos")[0]["id"])
+        second_id = self.engine.ingest(self.source())
+        self.store.save_config({"mode": "manual", "watch_enabled": False})
+        self.engine.tick()
+        self.assertEqual(self.store.item("scans", first_id)["status"], "recrop")
+        self.assertEqual(self.store.item("scans", second_id)["status"], "inbox")
+        self.store.save_config({"mode": "semi"})
+        self.engine.tick()
+        self.engine.tick()
+        self.assertEqual(self.store.item("scans", first_id)["status"], "processed")
+        self.assertEqual(self.store.item("scans", second_id)["status"], "processed")
 
     def test_return_rejects_uploaded_and_missing_original_without_changing_queue(self):
         scan_id = self.engine.ingest(self.source())
@@ -352,6 +447,25 @@ class ImportTests(Fixture):
         self.assertEqual({p["status"] for p in photos}, {"imported"})
         self.assertEqual(self.server.uploads, 2)
 
+    def test_manual_mode_allows_manual_import_then_automatic_continues(self):
+        self.store.save_config({"mode": "manual", "watch_enabled": False})
+        scan_id = self.engine.ingest(self.source())
+        self.engine.tick()
+        self.assertEqual(self.store.item("scans", scan_id)["status"], "inbox")
+        self.engine.tasks.put(("process", scan_id, None))
+        self.engine.tick()
+        first, second = self.store.rows("photos")
+        self.engine.tick()
+        self.assertEqual(self.server.uploads, 0)
+        self.engine.tasks.put(("import", first["id"], None))
+        self.engine.tick()
+        self.assertEqual(self.store.item("photos", first["id"])["status"], "imported")
+        self.assertEqual(self.store.item("photos", second["id"])["status"], "review")
+        self.store.save_config({"mode": "automatic"})
+        self.engine.tick()
+        self.assertEqual(self.store.item("photos", second["id"])["status"], "imported")
+        self.assertEqual(self.server.uploads, 2)
+
     def test_new_is_not_embedded_and_capture_precision_is_preserved(self):
         import subprocess
 
@@ -380,6 +494,19 @@ class WebTests(Fixture):
         headers = dict(self.headers, Origin="http://other-site")
         self.assertEqual(self.client.post("/api/settings", json={}, headers=headers).status_code, 403)
         self.assertEqual(self.client.get("/health").status_code, 200)
+
+    def test_mode_endpoint_persists_and_validates(self):
+        result = self.client.post("/api/mode", json={"mode": []}, headers=self.headers)
+        self.assertEqual(result.status_code, 400)
+        result = self.client.post("/api/mode", json={"mode": "automatic"}, headers=self.headers)
+        self.assertEqual(result.status_code, 400)
+        result = self.client.post("/api/mode", json={"mode": "semi"}, headers=self.headers)
+        self.assertEqual(result.status_code, 200)
+        self.assertEqual(Store(self.store.root, self.inbox).config()["mode"], "semi")
+        self.assertEqual(self.client.get("/api/state", headers=self.headers).json["mode"], "semi")
+        result = self.client.post("/api/mode", json={"mode": "manual"}, headers=self.headers)
+        self.assertEqual(result.status_code, 200)
+        self.assertEqual(self.store.config()["mode"], "manual")
 
     def test_branding_assets_are_served(self):
         page = self.client.get("/", headers=self.headers).get_data(as_text=True)
@@ -459,6 +586,56 @@ class WebTests(Fixture):
         self.assertEqual(self.store.item("scans", scan_id)["status"], "processed")
         self.assertEqual(len([p for p in self.store.rows("photos") if p["status"] == "review"]), 2)
 
+    def test_remove_crop_keeps_original_and_sibling_and_blocks_import(self):
+        engine = self.app.extensions["engine"]
+        scan_id = engine.ingest(self.source())
+        engine.process(scan_id)
+        first, second = self.store.rows("photos")
+        path = Path(self.store.item("photos", first["id"])["path"])
+        upload = path.with_suffix(".upload.jpg")
+        upload.write_bytes(b"temporary upload")
+        sibling = Path(self.store.item("photos", second["id"])["path"])
+        original = Path(self.store.item("scans", scan_id)["original"])
+        sibling_bytes, original_bytes = sibling.read_bytes(), original.read_bytes()
+        result = self.client.post(f"/api/photos/{first['id']}/remove", json={}, headers=self.headers)
+        self.assertEqual(result.status_code, 200)
+        self.assertFalse(path.exists())
+        self.assertFalse(upload.exists())
+        self.assertEqual(sibling.read_bytes(), sibling_bytes)
+        self.assertEqual(original.read_bytes(), original_bytes)
+        self.assertEqual(self.store.item("photos", first["id"])["status"], "discarded")
+        self.assertEqual(self.store.item("photos", second["id"])["status"], "review")
+        self.assertEqual(self.client.post(f"/api/photos/{first['id']}/import", json={}, headers=self.headers).status_code, 400)
+        with self.assertRaisesRegex(ValueError, "not available"):
+            engine.import_photo(first["id"])
+        self.assertEqual(engine.reset_photos()["protected"], 0)
+
+    def test_remove_crop_rejects_protected_queued_and_failed_deletion(self):
+        engine = self.app.extensions["engine"]
+        scan_id = engine.ingest(self.source())
+        engine.process(scan_id)
+        photo = self.store.rows("photos")[0]
+        url = f"/api/photos/{photo['id']}/remove"
+        path = Path(self.store.item("photos", photo["id"])["path"])
+        for status, asset_id in (("imported", "done"), ("importing", None), ("error", "partial")):
+            with self.subTest(status=status):
+                with self.store.connect() as db:
+                    db.execute("UPDATE photos SET status=?, asset_id=? WHERE id=?", (status, asset_id, photo["id"]))
+                self.assertEqual(self.client.post(url, json={}, headers=self.headers).status_code, 400)
+                self.assertTrue(path.is_file())
+        with self.store.connect() as db:
+            db.execute("UPDATE photos SET status='error', asset_id=NULL, error='prior error' WHERE id=?", (photo["id"],))
+        engine.tasks.put(("import", photo["id"], None))
+        self.assertEqual(self.client.post(url, json={}, headers=self.headers).status_code, 400)
+        engine.tasks.get_nowait()
+        with patch.object(Path, "unlink", side_effect=OSError("deletion failed")):
+            result = self.client.post(url, json={}, headers=self.headers)
+        self.assertEqual(result.status_code, 400)
+        self.assertIn("deletion failed", result.json["error"])
+        self.assertEqual(self.store.item("photos", photo["id"])["status"], "error")
+        self.assertEqual(self.store.item("photos", photo["id"])["error"], "prior error")
+        self.assertTrue(path.is_file())
+
     def test_crop_photo_preserves_review_and_other_images(self):
         engine = self.app.extensions["engine"]
         scan_id = engine.ingest(self.source())
@@ -528,7 +705,7 @@ class WebTests(Fixture):
                          ["recrop", "processed", "processed"])
         self.assertEqual(original.read_bytes(), original_bytes)
         self.assertEqual(first_path.read_bytes(), first_bytes)
-        self.store.save_config({"mode": "semi", "watch_enabled": False})
+        self.store.save_config({"mode": "manual", "watch_enabled": False})
         engine.tick()
         self.assertEqual(self.store.item("scans", scan_ids[0])["status"], "recrop")
 

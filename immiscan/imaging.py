@@ -9,6 +9,14 @@ Image.MAX_IMAGE_PIXELS = 60_000_000
 EXTENSIONS = {".jpg", ".jpeg", ".png", ".tif", ".tiff", ".bmp"}
 
 
+def white_pixel_percent(image: Image.Image) -> float:
+    rgb = np.asarray(image)
+    white = 0
+    for row in range(0, image.height, 512):
+        white += np.count_nonzero(np.all(rgb[row:row + 512] >= 245, axis=2))
+    return 100.0 * white / (image.width * image.height)
+
+
 def load_image(path: Path) -> Image.Image:
     with Image.open(path) as source:
         if source.width * source.height > 60_000_000:

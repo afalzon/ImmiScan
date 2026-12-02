@@ -17,8 +17,13 @@ ImmiScan is an independent project, not affiliated with Immich.
 | Semi automatic | New scans are cropped/straightened automatically. Review the resulting photos and click Import when ready. |
 | Fully automatic | Detect photos, crop/straighten, apply default tags/date and upload to Immich without review. Errors stop that item for manual attention. |
 
-Switch modes in **Settings**. Fully automatic mode also processes existing
+Switch modes using the header dropdown or in **Settings**. Fully automatic mode also processes existing
 waiting scans and photos. It does not retry failed items indefinitely.
+In semi-automatic mode, the web interface opens Step 2 on page load.
+Switch to **Manual** to stop automatic processing after current work finishes
+and handle scans yourself. The inbox can still be watched and new scans
+collected. Switching back to an automatic mode processes waiting items; fully
+automatic mode can also import waiting photos.
 
 ### Tabs
 
@@ -40,15 +45,21 @@ waiting scans and photos. It does not retry failed items indefinitely.
   using 90°, 45°, or 1° buttons or enter an angle in 0.1° increments, enter dates and
   tags, save with Enter, or import. Use **Crop photo** to trim the current
   photo in place; its review details stay intact, but trimmed edges cannot be
-  recovered there. Use **Return to Step 1** to remove a
+  recovered there. **Remove photo** permanently deletes an unimported cropped
+  image and its temporary upload file, while keeping the original scan and
+  other photos. Imported or partially uploaded photos cannot be removed here.
+  Use **Return to Step 1** to remove a
   selected unimported photo from this queue and re-crop its original scan.
   Other photos from that scan remain unchanged. The returned crop and its
   saved details are retained on disk, but its details are not transferred to
-  new crops. Returned scans wait for manual re-cropping in every mode; draw
-  only the regions you want to replace to avoid duplicates. Uploaded or
+  new crops. In semi-automatic mode the whole returned scan is automatically
+  detected again, potentially duplicating other photos, including imported
+  ones; a warning appears before returning it. Switch to Manual
+  first if you want to draw only the regions to replace. In manual and fully
+  automatic modes returned scans wait for manual re-cropping. Uploaded or
   partially uploaded photos cannot be returned. The queue survives restarts.
   **Reset current photos** returns all eligible unimported photos to their
-  original scans for manual re-cropping, retaining their old files and details
+  original scans for re-cropping, retaining their old files and details
   on disk. Imported and partially uploaded photos remain unchanged; avoid
   drawing them again when re-cropping shared scans. Photos whose originals
   are unavailable are skipped and reported. Wait for queued work to finish
@@ -56,6 +67,13 @@ waiting scans and photos. It does not retry failed items indefinitely.
 - **Imported** — local history, retained cropped photos and review details.
 - **Settings** (gear in the header) — processing mode, backing colour/tolerance, per-photo
   margin, minimum area, directories, defaults and Immich connection.
+
+The optional **Skip near-white crops** filter is off by default. When enabled,
+it skips any new crop (including manually drawn crops) if the configured
+percentage of its pixels has red, green and blue values of at least 245.
+Light photos can be skipped, so test the threshold before using automatic
+mode. If every crop is skipped, the scan is marked with an error for review;
+the original is retained. The filter does not affect existing crops.
 
 Multiple separate photos per scan are supported. Coloured backing sheets
 work best; without a sheet, ImmiScan tries rectangular edge detection.

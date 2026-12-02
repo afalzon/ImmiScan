@@ -229,16 +229,25 @@ class Engine:
                 folder.mkdir(parents=True, exist_ok=True)
                 info = metadata({"date": config["default_date"], "tags": config["default_tags"]})
                 photos = []
+                skipped = 0
                 for index, region in enumerate(regions, start=1):
+                    cropped = imaging.crop(image, region, region.get("margin", config["margin"]))
+                    if config["blank_filter_enabled"] and imaging.white_pixel_percent(cropped) >= config["blank_white_percent"]:
+                        skipped += 1
+                        continue
                     photo_id = uuid.uuid4().hex
                     name = f"{Path(scan['name']).stem}_{index:02}.jpg"
                     path = folder / f"{photo_id}.jpg"
-                    imaging.crop(image, region, region.get("margin", config["margin"])).save(path, "JPEG", quality=95, subsampling=0)
+                    cropped.save(path, "JPEG", quality=95, subsampling=0)
                     photos.append((photo_id, scan_id, name, str(path), json.dumps(info)))
+                if not photos:
+                    raise ValueError(f"All {skipped} crop(s) were filtered as blank. Adjust the filter or crop regions and retry.")
                 with self.store.connect() as db:
                     db.executemany("INSERT INTO photos(id,scan_id,name,path,metadata,status) VALUES (?,?,?,?,?,'review')", photos)
                     db.execute("UPDATE scans SET status='processed' WHERE id=?", (scan_id,))
                 self.message = f"Created {len(photos)} photo(s) from {scan['name']}."
+                if skipped:
+                    self.message += f" Skipped {skipped} near-white crop(s)."
             except HANDLED as error:
                 self.error("scans", scan_id, error)
                 raise
@@ -304,7 +313,7 @@ class Engine:
                 """).fetchall()
                 protected = db.execute("""
                     SELECT COUNT(*) FROM photos
-                    WHERE status NOT IN ('imported', 'returned')
+                    WHERE status NOT IN ('imported', 'returned', 'discarded')
                       AND (status NOT IN ('review', 'error') OR (asset_id IS NOT NULL AND asset_id != ''))
                 """).fetchone()[0]
                 eligible, missing = [], []
@@ -339,6 +348,25 @@ class Engine:
             self.message = f"Returned {photo['name']} to Step 1 for re-cropping."
             return photo["scan_id"]
 
+    def remove_photo(self, photo_id: str):
+        with self.lock:
+            if not self.tasks.empty():
+                raise ValueError("Wait for queued processing and imports to finish before removing a photo.")
+            photo = self.store.item("photos", photo_id)
+            if photo["status"] not in {"review", "error"} or photo["asset_id"]:
+                raise ValueError("An uploaded or importing photo cannot be removed here. Check it in Immich.")
+            path = Path(photo["path"])
+            with self.store.connect() as db:
+                db.execute("UPDATE photos SET status='discarded', error='' WHERE id=?", (photo_id,))
+            try:
+                path.with_suffix(".upload.jpg").unlink(missing_ok=True)
+                path.unlink()
+            except OSError:
+                with self.store.connect() as db:
+                    db.execute("UPDATE photos SET status=?, error=? WHERE id=?", (photo["status"], photo["error"], photo_id))
+                raise
+            self.message = f"Removed {photo['name']}. The original scan was kept."
+
     def import_photo(self, photo_id: str):
         with self.lock:
             photo = self.store.item("photos", photo_id)
@@ -346,6 +374,8 @@ class Engine:
                 return
             if photo["status"] == "returned":
                 raise ValueError("This photo was returned for re-cropping and cannot be imported.")
+            if photo["status"] not in {"review", "error"}:
+                raise ValueError("This photo is not available for import.")
             with self.store.connect() as db:
                 db.execute("UPDATE photos SET status='importing', error='' WHERE id=?", (photo_id,))
             client = None
@@ -385,7 +415,10 @@ class Engine:
                 task = None
                 if config["mode"] != "manual":
                     with self.store.connect() as db:
-                        scan = db.execute("SELECT id FROM scans WHERE status='inbox' ORDER BY created, rowid LIMIT 1").fetchone()
+                        statuses = ("inbox", "recrop") if config["mode"] == "semi" else ("inbox",)
+                        placeholders = ",".join("?" for _ in statuses)
+                        scan = db.execute(f"SELECT id FROM scans WHERE status IN ({placeholders}) ORDER BY created, rowid LIMIT 1",
+                                          statuses).fetchone()
                         photo = db.execute("SELECT id FROM photos WHERE status='review' ORDER BY created, rowid LIMIT 1").fetchone()
                     if scan:
                         task, item_id, options = "process", scan[0], None

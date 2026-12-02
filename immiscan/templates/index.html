@@ -12,7 +12,13 @@
   <header>
     <div class="brand"><h1><img src="/static/logo.png" alt="ImmiScan"></h1><p>Scanned photos, sorted and imported.</p></div>
     <div class="header-actions">
-      <span id="modeBadge" class="badge">Manual</span>
+      <label class="mode-control">Mode
+        <select id="modeSelect" aria-label="Processing mode">
+          <option value="manual">Manual</option>
+          <option value="semi">Semi automatic</option>
+          <option value="automatic">Fully automatic</option>
+        </select>
+      </label>
       <button type="button" class="settings-button" data-tab="settings" aria-label="Settings" title="Settings">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
           <path d="M12 2h2l.6 2.2a8 8 0 0 1 1.8.8l2-1.1 1.4 1.4-1.1 2a8 8 0 0 1 .8 1.8L22 10v4l-2.2.6a8 8 0 0 1-.8 1.8l1.1 2-1.4 1.4-2-1.1a8 8 0 0 1-1.8.8L14 22h-4l-.6-2.2a8 8 0 0 1-1.8-.8l-2 1.1-1.4-1.4 1.1-2a8 8 0 0 1-.8-1.8L2 14v-4l2.2-.6a8 8 0 0 1 .8-1.8l-1.1-2 1.4-1.4 2 1.1a8 8 0 0 1 1.8-.8L10 2h2z"/>
@@ -118,6 +124,7 @@
             <button id="importOne" type="button">Save &amp; import</button>
             <button id="skip" type="button" class="secondary">Next</button>
             <button id="cropPhoto" type="button" class="secondary">Crop photo</button>
+            <button id="removePhoto" type="button" class="secondary">Remove photo</button>
             <button id="returnPhoto" type="button" class="secondary">Return to Step 1</button>
           </div>
           <p class="muted">Tab between fields. Enter saves and advances. Partial uploads are locked; retry their import to finish tagging.</p>
@@ -152,6 +159,11 @@
         <label>Minimum photo area (% of scan)<input name="min_photo_area" type="number" min="0.5" max="90" step="0.1"></label>
       </div>
       <p class="muted">Positive margins expand each crop; negative margins trim its edges. No backing sheet uses edge detection. Touching or overlapping photos may need manually drawn regions.</p>
+      <label class="check"><input name="blank_filter_enabled" type="checkbox"> Skip near-white crops</label>
+      <div class="grid">
+        <label>Minimum near-white pixels (%)<input name="blank_white_percent" type="number" min="1" max="100" step="any" required></label>
+      </div>
+      <p class="muted">Applies to all new crops, including manually drawn regions. Pixels with red, green and blue values of at least 245 count as near-white. Light photos can also be skipped; originals are kept. If all crops are skipped, the scan waits with an error.</p>
       <h2>Defaults &amp; folders</h2>
       <div class="grid">
         <label>Default tags<input name="default_tags" placeholder="family archive"></label>

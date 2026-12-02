@@ -58,7 +58,7 @@ class Store:
                 "cropped": str(self.root / "cropped"), "backing_enabled": True,
                 "backing_colour": "#ff00ff", "colour_tolerance": 55,
                 "margin": 0.008, "min_photo_area": 0.04, "default_tags": "", "default_date": "",
-                "watch_enabled": True}
+                "watch_enabled": True, "blank_filter_enabled": False, "blank_white_percent": 98}
 
     @contextlib.contextmanager
     def connect(self):
@@ -75,6 +75,8 @@ class Store:
     def config(self, public: bool = False) -> dict:
         with self.connect() as db:
             config = json.loads(db.execute("SELECT value FROM config WHERE id=1").fetchone()[0])
+        config.setdefault("blank_filter_enabled", False)
+        config.setdefault("blank_white_percent", 98)
         if public:
             config["api_key_set"] = bool(config.pop("api_key"))
         return config
@@ -86,10 +88,11 @@ class Store:
         config.update(data)
         if config["mode"] not in {"manual", "semi", "automatic"}:
             raise ValueError("Choose manual, semi or automatic mode.")
-        for key in ("watch_enabled", "backing_enabled"):
+        for key in ("watch_enabled", "backing_enabled", "blank_filter_enabled"):
             if not isinstance(config[key], bool):
                 raise ValueError(f"{key} must be a boolean.")
-        for key, low, high in (("margin", -0.3, 0.2), ("colour_tolerance", 1, 200), ("min_photo_area", 0.005, 0.9)):
+        for key, low, high in (("margin", -0.3, 0.2), ("colour_tolerance", 1, 200),
+                               ("min_photo_area", 0.005, 0.9), ("blank_white_percent", 1, 100)):
             value = config[key]
             if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or not low <= value <= high:
                 raise ValueError(f"{key} must be between {low} and {high}.")

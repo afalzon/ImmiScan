@@ -2,7 +2,7 @@ const $ = id => document.getElementById(id);
 let tab = 'scans', selected = null, state = {scans: [], photos: []}, regions = [], regionIndex = -1;
 let scanImage = null, dragStart = null, loading = false, settingsLoaded = false, lastMessage = '';
 let photoCropping = false;
-const modeNames = {manual: 'Manual', semi: 'Semi automatic', automatic: 'Fully automatic'};
+let initialNavigation = true, userNavigated = false;
 
 async function api(path, body) {
   const options = body === undefined ? {} : {
@@ -27,7 +27,7 @@ async function action(callback, report = notice) {
 }
 function items() {
   if (tab === 'scans') return state.scans.filter(s => s.status !== 'processed' && !s.status.startsWith('ignored_'));
-  return state.photos.filter(p => tab === 'imported' ? p.status === 'imported' : !['imported', 'returned'].includes(p.status));
+  return state.photos.filter(p => tab === 'imported' ? p.status === 'imported' : !['imported', 'returned', 'discarded'].includes(p.status));
 }
 function current() { return items().find(item => item.id === selected); }
 function button(text, callback, className = '') {
@@ -60,7 +60,8 @@ function sidebar() {
 }
 function lockReview() {
   const item = current();
-  const locked = !item || item.status === 'importing' || !!item.asset_id || state.mode === 'automatic';
+  const automaticRunning = state.mode === 'automatic';
+  const locked = !item || item.status === 'importing' || !!item.asset_id || automaticRunning;
   const pendingRotation = !$('fineAngle').validity.valid || $('fineAngle').value === '' || Number($('fineAngle').value) !== 0;
   for (const id of ['date', 'tags', 'approximate', 'fineAngle', 'fineLeft', 'fineRight',
     'rotateLeft45', 'rotateLeft90', 'rotateRight45', 'rotateRight90']) $(id).disabled = locked;
@@ -69,16 +70,21 @@ function lockReview() {
   $('applyPhotoCrop').disabled = locked || !photoCropping || !scanImage || regions.length !== 1;
   $('applyFine').disabled = locked || !$('fineAngle').validity.valid || $('fineAngle').value === '' || Number($('fineAngle').value) === 0;
   $('resetFine').disabled = locked || !pendingRotation;
-  $('importOne').disabled = !item || item.status === 'importing' || state.mode === 'automatic' || pendingRotation;
+  $('importOne').disabled = !item || item.status === 'importing' || automaticRunning || pendingRotation;
   $('returnPhoto').disabled = !item || !['review', 'error'].includes(item.status) || !!item.asset_id;
+  $('removePhoto').disabled = !item || !['review', 'error'].includes(item.status) || !!item.asset_id;
   $('importOne').textContent = item?.asset_id ? 'Retry import / tags' : 'Save & import';
 }
 async function refresh() {
   state = await api('/state');
+  if (initialNavigation) {
+    initialNavigation = false;
+    if (!userNavigated && state.mode === 'semi') switchTab('photos');
+  }
   $('scanCount').textContent = state.scans.filter(s => s.status !== 'processed' && !s.status.startsWith('ignored_')).length;
-  $('photoCount').textContent = state.photos.filter(p => !['imported', 'returned'].includes(p.status)).length;
+  $('photoCount').textContent = state.photos.filter(p => !['imported', 'returned', 'discarded'].includes(p.status)).length;
   $('importCount').textContent = state.photos.filter(p => p.status === 'imported').length;
-  $('modeBadge').textContent = modeNames[state.mode];
+  $('modeSelect').value = state.mode;
   $('activity').textContent = state.active ? 'Working — ' + state.active.split(':')[0] : 'Ready';
   if (state.message && state.message !== lastMessage) { notice(state.message); lastMessage = state.message; }
   if (tab !== 'settings') {
@@ -140,7 +146,35 @@ function switchTab(next) {
   if (tab === 'settings') action(loadSettings);
   else choose(null);
 }
-for (const element of document.querySelectorAll('[data-tab]')) element.addEventListener('click', () => switchTab(element.dataset.tab));
+for (const element of document.querySelectorAll('[data-tab]')) element.addEventListener('click', () => {
+  userNavigated = true;
+  switchTab(element.dataset.tab);
+});
+function confirmModeChange(mode) {
+  if (mode === state.mode) return true;
+  if (mode === 'automatic') return confirm('Fully automatic mode will crop and import existing waiting items too. Continue?');
+  if (mode === 'semi' && state.scans.some(scan => scan.status === 'recrop'))
+    return confirm('Semi automatic mode will re-detect returned scans, potentially duplicating existing photos, including imported ones. Continue?');
+  return true;
+}
+$('modeSelect').addEventListener('change', () => {
+  if (loading) { $('modeSelect').value = state.mode; return; }
+  action(async () => {
+    const mode = $('modeSelect').value;
+    if (!confirmModeChange(mode)) { $('modeSelect').value = state.mode; return; }
+    $('modeSelect').disabled = true;
+    notice('Changing mode after any current work finishes…');
+    try {
+      const result = await api('/mode', {mode});
+      await refresh();
+      if (settingsLoaded) $('settings').elements.mode.value = state.mode;
+      notice(result.message);
+    } catch (error) {
+      $('modeSelect').value = state.mode;
+      throw error;
+    } finally { $('modeSelect').disabled = false; }
+  });
+});
 
 function updateCropPreview() {
   const region = regions[regionIndex], panel = $('cropPreviewPanel');
@@ -324,19 +358,41 @@ $('review').addEventListener('submit', event => {
 });
 $('skip').addEventListener('click', nextPhoto);
 $('returnPhoto').addEventListener('click', () => action(async () => {
-  if (!current() || !confirm('Return this photo to Step 1 for re-cropping? Its review details will not be transferred to the new crop. Other photos from the scan will stay as they are.')) return;
+  if (!current() || !confirm('Return this photo to Step 1 for re-cropping? Its review details will not transfer. Other photos remain unchanged. In semi automatic mode the whole scan will be detected again, which can create duplicates of other photos, including imported ones. Switch to Manual first to crop manually.')) return;
   const result = await api('/photos/' + selected + '/return', {});
   await refresh();
-  switchTab('scans');
-  choose(result.scan_id);
+  if (state.mode === 'semi') {
+    switchTab('photos');
+    notice('Returned scan for automatic detection. Existing photos are kept; check for duplicates.');
+  } else {
+    switchTab('scans');
+    choose(result.scan_id);
+    notice(result.message);
+  }
+}));
+$('removePhoto').addEventListener('click', () => action(async () => {
+  if (!current() || !confirm('Permanently delete this cropped photo? The original scan and other photos are kept.')) return;
+  const id = selected, index = items().findIndex(item => item.id === id);
+  const result = await api('/photos/' + id + '/remove', {});
+  const wasSelected = tab === 'photos' && selected === id;
+  await refresh();
+  if (wasSelected && tab === 'photos' && !selected) {
+    const list = items();
+    choose(list[Math.min(index, list.length - 1)]?.id || null);
+  }
   notice(result.message);
 }));
 $('resetPhotos').addEventListener('click', () => action(async () => {
-  if (!confirm('Return all unimported current photos to Step 1 for re-cropping? Their review details will not transfer to new crops. Original scans and imported or partially uploaded photos are kept. Re-cropping scans that contain protected photos can create duplicates.')) return;
+  if (!confirm('Return all unimported current photos to Step 1 for re-cropping? Their review details will not transfer. Originals and imported or partially uploaded photos are kept. In semi automatic mode entire scans will be detected again and may duplicate existing photos, including imported ones. Switch to Manual first to crop manually.')) return;
   const result = await api('/photos/reset', {});
   await refresh();
-  if (result.returned) switchTab('scans');
-  notice(result.message);
+  if (result.returned && state.mode === 'semi') {
+    switchTab('photos');
+    notice(result.message + ' Scans will be detected automatically; check for duplicates.');
+  } else {
+    if (result.returned) switchTab('scans');
+    notice(result.message);
+  }
 }));
 $('cropPhoto').addEventListener('click', () => {
   if (loading || $('cropPhoto').disabled) return;
@@ -437,7 +493,7 @@ $('settings').addEventListener('submit', event => {
       data[input.name] = input.type === 'checkbox' ? input.checked : input.type === 'number' ? Number(input.value) : input.value;
     }
     data.margin /= 100; data.min_photo_area /= 100;
-    if (data.mode === 'automatic' && !confirm('Fully automatic mode will crop and import existing waiting items too. Continue?')) return;
+    if (!confirmModeChange(data.mode)) return;
     await api('/settings', data); await loadSettings(); await refresh(); settingsNotice('Settings saved.');
   }, settingsNotice);
 });
