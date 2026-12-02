@@ -166,6 +166,7 @@ function updateCropPreview() {
   ctx.rotate(-angle);
   ctx.translate(-cx, -cy);
   ctx.drawImage(scanImage, 0, 0);
+  // Match the cropper's replicated borders when the crop extends beyond the scan.
   if (left < 0) ctx.drawImage(scanImage, 0, 0, 1, ih, left, 0, -left, ih);
   if (right > iw) ctx.drawImage(scanImage, iw - 1, 0, 1, ih, iw, 0, right - iw, ih);
   if (top < 0) ctx.drawImage(scanImage, 0, 0, iw, 1, 0, top, iw, -top);
