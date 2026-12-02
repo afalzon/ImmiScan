@@ -347,6 +347,29 @@ class ModeTests(Fixture):
             with self.subTest(date=date), self.assertRaises(ValueError):
                 metadata({"date": date})
 
+    def test_description_defaults_and_legacy_photo_metadata(self):
+        config = self.store.config()
+        del config["default_description"]
+        with self.store.connect() as db:
+            db.execute("UPDATE config SET value=? WHERE id=1", (json.dumps(config),))
+        self.assertEqual(self.store.config()["default_description"], "")
+        self.store.save_config({"default_description": " Family picnic "})
+        scan_id = self.engine.ingest(self.source())
+        self.engine.process(scan_id)
+        first, second = self.store.rows("photos")
+        self.assertEqual(first["metadata"]["description"], "Family picnic")
+        self.engine.update_photo(first["id"], {"date": "1975", "tags": "family", "description": "Garden"})
+        self.engine.update_photo(first["id"], {"date": "1976", "tags": "family"})
+        self.assertEqual(json.loads(self.store.item("photos", first["id"])["metadata"])["description"], "Garden")
+        old = json.loads(self.store.item("photos", second["id"])["metadata"])
+        del old["description"]
+        with self.store.connect() as db:
+            db.execute("UPDATE photos SET metadata=? WHERE id=?", (json.dumps(old), second["id"]))
+        self.assertEqual(self.store.rows("photos")[1]["metadata"]["description"], "")
+        for invalid in (None, 42, "a" * 2001, "line\nbreak", "bad\x00text"):
+            with self.subTest(description=invalid), self.assertRaises(ValueError):
+                metadata({"description": invalid})
+
 
 class FakeImmich(BaseHTTPRequestHandler):
     def log_message(self, *args):
@@ -480,6 +503,23 @@ class ImportTests(Fixture):
         self.assertNotIn("new", info["Keywords"])
         self.assertIn("scanned", info["TagsList"])
 
+    def test_description_is_embedded_in_upload_copy(self):
+        import subprocess
+
+        source, target = self.inbox / "photo.jpg", self.inbox / "upload.jpg"
+        Image.new("RGB", (80, 60), "blue").save(source)
+        prepare_upload(source, target, metadata({"description": "Café by the sea – 1981"}))
+        result = subprocess.run(["exiftool", "-json", "-XMP-dc:Description", str(target)],
+                                check=True, capture_output=True, text=True)
+        self.assertEqual(json.loads(result.stdout)[0]["Description"], "Café by the sea – 1981")
+        self.assertNotEqual(source.read_bytes(), target.read_bytes())
+
+    def test_import_sends_description_in_upload(self):
+        photo_id = self.photo()
+        self.engine.update_photo(photo_id, {"description": "Family picnic"})
+        self.engine.import_photo(photo_id)
+        self.assertIn(b"Family picnic", self.server.upload_body)
+
 
 class WebTests(Fixture):
     def setUp(self):
@@ -507,6 +547,38 @@ class WebTests(Fixture):
         result = self.client.post("/api/mode", json={"mode": "manual"}, headers=self.headers)
         self.assertEqual(result.status_code, 200)
         self.assertEqual(self.store.config()["mode"], "manual")
+
+    def test_batch_description_replaces_editable_queue_only(self):
+        engine = self.app.extensions["engine"]
+        for _ in range(3):
+            engine.process(engine.ingest(self.source()))
+        photos = self.store.rows("photos")
+        engine.update_photo(photos[0]["id"], {"date": "1975", "tags": "family", "description": "Old"})
+        with self.store.connect() as db:
+            db.execute("UPDATE photos SET status='error', error='keep error' WHERE id=?", (photos[1]["id"],))
+            db.execute("UPDATE photos SET status='error', asset_id='partial' WHERE id=?", (photos[2]["id"],))
+            db.execute("UPDATE photos SET status='importing' WHERE id=?", (photos[3]["id"],))
+            db.execute("UPDATE photos SET status='imported', asset_id='done' WHERE id=?", (photos[4]["id"],))
+            db.execute("UPDATE photos SET status='returned' WHERE id=?", (photos[5]["id"],))
+        url = "/api/photos/description"
+        engine.tasks.put(("import", photos[0]["id"], None))
+        self.assertEqual(self.client.post(url, json={"description": "Trip"}, headers=self.headers).status_code, 400)
+        engine.tasks.get_nowait()
+        self.assertEqual(self.client.post(url, json={"description": 1}, headers=self.headers).status_code, 400)
+        result = self.client.post(url, json={"description": "Trip"}, headers=self.headers)
+        self.assertEqual(result.status_code, 200)
+        self.assertEqual((result.json["updated"], result.json["protected"]), (2, 2))
+        updated = self.store.rows("photos")
+        self.assertEqual([p["metadata"]["description"] for p in updated], ["Trip", "Trip", "", "", "", ""])
+        self.assertEqual(updated[0]["metadata"]["date"], "1975")
+        self.assertEqual(updated[0]["metadata"]["tags"], ["family"])
+        self.assertEqual(updated[1]["status"], "error")
+        self.assertEqual(updated[1]["error"], "keep error")
+        self.assertEqual(self.client.post(url, json={"description": ""}, headers=self.headers).json["updated"], 2)
+        self.assertEqual(self.store.rows("photos")[0]["metadata"]["description"], "")
+        self.store.save_config({"mode": "automatic", "server_url": "http://localhost:1", "api_key": "test-key"})
+        self.assertEqual(self.client.post(url, json={"description": "Too late"}, headers=self.headers).status_code, 400)
+        self.assertEqual(self.store.rows("photos")[0]["metadata"]["description"], "")
 
     def test_branding_assets_are_served(self):
         page = self.client.get("/", headers=self.headers).get_data(as_text=True)
@@ -537,6 +609,34 @@ class WebTests(Fixture):
         self.assertEqual(result.status_code, 200)
         self.assertEqual(self.store.item("scans", scan["id"])["status"], "inbox")
         self.assertEqual(self.client.get("/api/state", headers=self.headers).json["margin"], self.store.config()["margin"])
+
+    def test_white_measurements_use_real_crops_and_saved_photo(self):
+        engine = self.app.extensions["engine"]
+        path = self.inbox / "mixed.png"
+        image = Image.new("RGB", (400, 200), "white")
+        ImageDraw.Draw(image).rectangle((200, 0, 399, 199), fill="blue")
+        image.save(path)
+        scan_id = engine.ingest(path)
+        regions = [{"x": .25, "y": .5, "w": .4, "h": .8, "angle": 0, "margin": -.1},
+                   {"x": .75, "y": .5, "w": .4, "h": .8, "angle": 0, "margin": 0},
+                   {"x": .5, "y": .5, "w": .4, "h": .8, "angle": 0, "margin": 0}]
+        result = self.client.post(f"/api/scans/{scan_id}/whiteness", json={"regions": regions}, headers=self.headers)
+        self.assertEqual(result.status_code, 200)
+        expected = [float(imaging.white_pixel_percent(imaging.crop(image, region, region["margin"]))) for region in regions]
+        self.assertEqual(result.json, {"percentages": expected, "threshold": 98, "enabled": False})
+        self.assertEqual(expected[:2], [100.0, 0.0])
+        self.assertAlmostEqual(expected[2], 50.0, delta=1)
+        self.assertEqual(self.store.item("scans", scan_id)["status"], "inbox")
+        self.assertEqual(self.store.rows("photos"), [])
+        self.assertEqual(self.client.post(f"/api/scans/{scan_id}/whiteness", json={"regions": []}, headers=self.headers).status_code, 400)
+
+        engine.process(scan_id, regions)
+        photo = self.store.rows("photos")[0]
+        self.store.save_config({"blank_filter_enabled": True, "blank_white_percent": 99.5})
+        result = self.client.get(f"/api/photos/{photo['id']}/whiteness", headers=self.headers)
+        self.assertEqual(result.status_code, 200)
+        self.assertEqual(result.json, {"percentage": 100.0, "threshold": 99.5, "enabled": True})
+        self.assertEqual(self.store.item("photos", photo["id"])["status"], "review")
 
     def test_secret_is_not_returned_and_blank_keeps_it(self):
         result = self.client.post("/api/settings", json={"api_key": "private-key"}, headers=self.headers)

@@ -86,6 +86,15 @@
             </div>
             <button id="removeRegion" class="secondary">Remove selected crop</button>
           </div>
+          <button id="analyzeRegions" type="button" class="secondary" disabled>Measure near-white pixels</button>
+          <div id="regionWhiteInfo" hidden>
+            <p id="regionWhiteSummary" class="muted"></p>
+            <table class="white-table">
+              <caption>Near-white pixels in proposed crops (before JPEG encoding)</caption>
+              <thead><tr><th scope="col">Crop</th><th scope="col">Near-white</th><th scope="col">Threshold</th></tr></thead>
+              <tbody id="regionWhiteRows"></tbody>
+            </table>
+          </div>
           <button id="process" class="primary">Create cropped photos</button>
         </div>
         <div id="photoCropTools" class="card" hidden>
@@ -102,8 +111,20 @@
             <label>When was it taken?<input id="date" type="text" placeholder="YYYY, YYYY-MM or YYYY-MM-DD" autocomplete="off"></label>
             <label>Tags<input id="tags" type="text" placeholder="family, beach, holidays" autocomplete="off"></label>
           </div>
+          <label>Description<input id="description" type="text" maxlength="2000" placeholder="People, place, occasion or memories"></label>
+          <button id="batchDescription" type="button" class="secondary">Apply description to Step 2 queue</button>
+          <p class="muted">Replaces descriptions for all editable photos in Step 2. Uploaded or partially uploaded photos are kept unchanged.</p>
           <label class="check"><input id="approximate" type="checkbox"> Date is approximate</label>
           <p class="muted">Unknown dates can stay blank. Every import gets <strong>scanned</strong> and <strong>new</strong>. Remove new in Immich after checking faces and details.</p>
+          <button id="analyzePhoto" type="button" class="secondary">Measure near-white pixels</button>
+          <div id="photoWhiteInfo" hidden>
+            <p id="photoWhiteSummary" class="muted"></p>
+            <table class="white-table">
+              <caption>Near-white pixels in the saved photo (JPEG and edits can change the original percentage)</caption>
+              <thead><tr><th scope="col">Photo</th><th scope="col">Near-white</th><th scope="col">Threshold</th></tr></thead>
+              <tbody id="photoWhiteRows"></tbody>
+            </table>
+          </div>
           <div class="fine-rotation">
             <label for="fineAngle">Rotation preview (degrees)</label>
             <div class="toolbar">
@@ -169,6 +190,7 @@
         <label>Default tags<input name="default_tags" placeholder="family archive"></label>
         <label>Default capture date<input name="default_date" placeholder="Leave blank if unknown"></label>
       </div>
+      <label>Default description for new crops<input name="default_description" maxlength="2000" placeholder="Leave blank if unknown"></label>
       <label class="check"><input name="watch_enabled" type="checkbox"> Watch the inbox for new scans</label>
       <label>Inbox directory (inside /input)<input name="inbox" required></label>
       <div class="grid">

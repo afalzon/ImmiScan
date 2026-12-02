@@ -146,6 +146,14 @@ def create_app(root: Path, input_root: Path, password: str) -> Flask:
         with engine.lock:
             return jsonify(engine.detect(scan_id))
 
+    @app.post("/api/scans/<scan_id>/whiteness")
+    def scan_whiteness(scan_id):
+        return jsonify(engine.scan_whiteness(scan_id, body().get("regions")))
+
+    @app.get("/api/photos/<photo_id>/whiteness")
+    def photo_whiteness(photo_id):
+        return jsonify(engine.photo_whiteness(photo_id))
+
     @app.post("/api/scans/refresh")
     def refresh_scans():
         return jsonify(engine.refresh_scans())
@@ -187,6 +195,10 @@ def create_app(root: Path, input_root: Path, password: str) -> Flask:
     @app.post("/api/photos/reset")
     def reset_photos():
         return jsonify(engine.reset_photos())
+
+    @app.post("/api/photos/description")
+    def batch_description():
+        return jsonify(engine.update_batch_description(body().get("description")))
 
     @app.post("/api/photos/<photo_id>/return")
     def return_photo(photo_id):

@@ -63,6 +63,9 @@ input[type=color] { height: 43px; padding: 3px; }
 .regions { display: flex; gap: 6px; margin: 14px 0; flex-wrap: wrap; }
 .regions button { background: #2e4054; color: #fff; }
 .regions button.selected { border-color: var(--accent); color: var(--accent); }
+.white-table { border-collapse: collapse; margin: 10px 0 16px; }
+.white-table caption { text-align: left; color: var(--muted); font-size: 13px; margin-bottom: 6px; }
+.white-table th, .white-table td { text-align: left; padding: 5px 14px 5px 0; border-bottom: 1px solid var(--line); }
 footer { text-align: center; padding: 20px; }
 @media (max-width: 850px) { #workspace { grid-template-columns: 1fr; } .items { max-height: 200px; } .viewer { height: 45vh; min-height: 240px; } .grid { grid-template-columns: 1fr; } .five { grid-template-columns: repeat(2, 1fr); } }
 @media (max-width: 850px) { .crop-preview { height: max(240px, 45vh); } }

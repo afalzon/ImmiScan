@@ -19,11 +19,14 @@ def metadata(data: dict) -> dict:
     tags = data.get("tags", "")
     if not isinstance(tags, str) or len(tags) > 1000 or any(c in tags for c in "\r\n\x00"):
         raise ValueError("Tags must be comma-separated text, at most 1000 characters.")
+    description = data.get("description", "")
+    if not isinstance(description, str) or len(description) > 2000 or any(c in description for c in "\r\n\x00"):
+        raise ValueError("Description must be a single line of text, at most 2000 characters.")
     approximate = data.get("approximate", False)
     if not isinstance(approximate, bool):
         raise ValueError("Approximate must be a boolean.")
     return {"date": date, "tags": list(dict.fromkeys(t.strip() for t in tags.split(",") if t.strip())),
-            "approximate": bool(date) and (len(date) < 10 or approximate)}
+            "approximate": bool(date) and (len(date) < 10 or approximate), "description": description.strip()}
 
 
 class Store:
@@ -57,7 +60,7 @@ class Store:
                 "inbox": str(self.input_root), "originals": str(self.root / "originals"),
                 "cropped": str(self.root / "cropped"), "backing_enabled": True,
                 "backing_colour": "#ff00ff", "colour_tolerance": 55,
-                "margin": 0.008, "min_photo_area": 0.04, "default_tags": "", "default_date": "",
+                "margin": 0.008, "min_photo_area": 0.04, "default_tags": "", "default_date": "", "default_description": "",
                 "watch_enabled": True, "blank_filter_enabled": False, "blank_white_percent": 98}
 
     @contextlib.contextmanager
@@ -77,6 +80,7 @@ class Store:
             config = json.loads(db.execute("SELECT value FROM config WHERE id=1").fetchone()[0])
         config.setdefault("blank_filter_enabled", False)
         config.setdefault("blank_white_percent", 98)
+        config.setdefault("default_description", "")
         if public:
             config["api_key_set"] = bool(config.pop("api_key"))
         return config
@@ -108,7 +112,7 @@ class Store:
             url = urlsplit(config["server_url"])
             if url.scheme not in {"https", "http"} or not url.netloc or url.username or url.password or url.query or url.fragment:
                 raise ValueError("Use an http(s) Immich URL without credentials, query or fragment.")
-        metadata({"date": config["default_date"], "tags": config["default_tags"]})
+        metadata({"date": config["default_date"], "tags": config["default_tags"], "description": config["default_description"]})
         paths = []
         for key, parent in (("inbox", self.input_root), ("originals", self.root), ("cropped", self.root)):
             if not isinstance(config[key], str):
@@ -144,6 +148,7 @@ class Store:
                 row.pop(key, None)
             if "metadata" in row:
                 row["metadata"] = json.loads(row["metadata"])
+                row["metadata"].setdefault("description", "")
         return result
 
     def item(self, table: str, item_id: str) -> dict:

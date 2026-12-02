@@ -214,6 +214,29 @@ class Engine:
         image = imaging.load_image(Path(scan["original"]))
         return {"regions": imaging.detect(image, self.store.config()), "width": image.width, "height": image.height}
 
+    def scan_whiteness(self, scan_id: str, regions: object) -> dict:
+        regions = imaging.validate_regions(regions)
+        with self.lock:
+            scan = self.store.item("scans", scan_id)
+            if not scan["original"]:
+                raise ValueError("This scan has no readable original.")
+            config = self.store.config()
+            image = imaging.load_image(Path(scan["original"]))
+            percentages = [
+                float(imaging.white_pixel_percent(imaging.crop(image, region, region.get("margin", config["margin"]))))
+                for region in regions
+            ]
+            return {"percentages": percentages, "threshold": config["blank_white_percent"],
+                    "enabled": config["blank_filter_enabled"]}
+
+    def photo_whiteness(self, photo_id: str) -> dict:
+        with self.lock:
+            photo = self.store.item("photos", photo_id)
+            config = self.store.config()
+            image = imaging.load_image(Path(photo["path"]))
+            return {"percentage": float(imaging.white_pixel_percent(image)), "threshold": config["blank_white_percent"],
+                    "enabled": config["blank_filter_enabled"]}
+
     def process(self, scan_id: str, regions=None):
         with self.lock:
             scan = self.store.item("scans", scan_id)
@@ -227,7 +250,8 @@ class Engine:
                 regions = imaging.validate_regions(regions) if regions is not None else imaging.detect(image, config)
                 folder = Path(config["cropped"]) / scan_id
                 folder.mkdir(parents=True, exist_ok=True)
-                info = metadata({"date": config["default_date"], "tags": config["default_tags"]})
+                info = metadata({"date": config["default_date"], "tags": config["default_tags"],
+                                 "description": config["default_description"]})
                 photos = []
                 skipped = 0
                 for index, region in enumerate(regions, start=1):
@@ -253,13 +277,44 @@ class Engine:
                 raise
 
     def update_photo(self, photo_id: str, data: dict):
-        info = metadata(data)
         with self.lock:
             photo = self.store.item("photos", photo_id)
             if photo["status"] not in {"review", "error"} or photo["asset_id"]:
                 raise ValueError("This photo is already uploaded. Retry failed tags or edit it in Immich.")
+            if "description" not in data:
+                data = {**data, "description": json.loads(photo["metadata"]).get("description", "")}
+            info = metadata(data)
             with self.store.connect() as db:
                 db.execute("UPDATE photos SET metadata=?, status='review', error='' WHERE id=?", (json.dumps(info), photo_id))
+
+    def update_batch_description(self, description: object) -> dict:
+        description = metadata({"description": description})["description"]
+        with self.lock:
+            if self.store.config()["mode"] == "automatic":
+                raise ValueError("Switch to manual or semi automatic mode before changing the queue.")
+            if not self.tasks.empty():
+                raise ValueError("Wait for queued processing and imports to finish before changing the queue.")
+            with self.store.connect() as db:
+                rows = db.execute("""
+                    SELECT id, metadata, status, asset_id FROM photos
+                    WHERE status NOT IN ('imported', 'returned', 'discarded')
+                """).fetchall()
+                updates = []
+                protected = 0
+                for row in rows:
+                    if row["status"] not in {"review", "error"} or row["asset_id"]:
+                        protected += 1
+                        continue
+                    info = json.loads(row["metadata"])
+                    info["description"] = description
+                    updates.append((json.dumps(info), row["id"]))
+                if not updates:
+                    raise ValueError("There are no editable photos in the queue.")
+                db.executemany("UPDATE photos SET metadata=? WHERE id=?", updates)
+            self.message = f"Updated the description for {len(updates)} photo(s)."
+            if protected:
+                self.message += f" Kept {protected} importing or partially uploaded photo(s) unchanged."
+            return {"message": self.message, "updated": len(updates), "protected": protected}
 
     def rotate_photo(self, photo_id: str, degrees: float = 90):
         if (isinstance(degrees, bool) or not isinstance(degrees, (int, float))

@@ -93,6 +93,8 @@ def prepare_upload(source: Path, target: Path, info: dict):
         parts = info["date"].split("-")
         date = f"{parts[0]}:{parts[1] if len(parts) > 1 else '01'}:{parts[2] if len(parts) > 2 else '01'} 12:00:00"
         args += [f"-DateTimeOriginal={date}", f"-CreateDate={date}", "-OffsetTimeOriginal=+00:00", "-OffsetTimeDigitized=+00:00"]
+    if info.get("description"):
+        args.append(f"-XMP-dc:Description={info['description']}")
     for tag in tags:
         if tag != "new":
             args += [f"-IPTC:Keywords+={tag}", f"-XMP-digiKam:TagsList+={tag}"]

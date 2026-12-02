@@ -3,6 +3,7 @@ let tab = 'scans', selected = null, state = {scans: [], photos: []}, regions = [
 let scanImage = null, dragStart = null, loading = false, settingsLoaded = false, lastMessage = '';
 let photoCropping = false;
 let initialNavigation = true, userNavigated = false;
+let whiteAnalysisVersion = 0;
 
 async function api(path, body) {
   const options = body === undefined ? {} : {
@@ -18,6 +19,23 @@ async function api(path, body) {
 
 function notice(text) { $('notice').textContent = text; }
 function settingsNotice(text) { $('settingsNotice').textContent = text; }
+function clearWhiteAnalysis() {
+  whiteAnalysisVersion++;
+  $('regionWhiteInfo').hidden = true;
+  $('photoWhiteInfo').hidden = true;
+}
+function showWhiteAnalysis(prefix, names, percentages, result) {
+  const rows = $(prefix + 'WhiteRows'); rows.replaceChildren();
+  percentages.forEach((value, index) => {
+    const row = document.createElement('tr');
+    for (const text of [names[index], value.toFixed(3) + '%', value >= result.threshold ? 'At or above' : 'Below']) {
+      const cell = document.createElement('td'); cell.textContent = text; row.append(cell);
+    }
+    rows.append(row);
+  });
+  $(prefix + 'WhiteSummary').textContent = `Threshold: ${result.threshold}% (${result.enabled ? 'filter enabled' : 'filter off'}). Crops at or above the threshold are skipped when the filter is enabled. Values are rounded; comparisons use the exact percentage. Near-white means all RGB channels are at least 245.`;
+  $(prefix + 'WhiteInfo').hidden = false;
+}
 async function action(callback, report = notice) {
   if (loading) return;
   loading = true;
@@ -63,7 +81,7 @@ function lockReview() {
   const automaticRunning = state.mode === 'automatic';
   const locked = !item || item.status === 'importing' || !!item.asset_id || automaticRunning;
   const pendingRotation = !$('fineAngle').validity.valid || $('fineAngle').value === '' || Number($('fineAngle').value) !== 0;
-  for (const id of ['date', 'tags', 'approximate', 'fineAngle', 'fineLeft', 'fineRight',
+  for (const id of ['date', 'tags', 'description', 'batchDescription', 'approximate', 'fineAngle', 'fineLeft', 'fineRight',
     'rotateLeft45', 'rotateLeft90', 'rotateRight45', 'rotateRight90']) $(id).disabled = locked;
   $('save').disabled = locked || pendingRotation;
   $('cropPhoto').disabled = locked || pendingRotation;
@@ -94,6 +112,7 @@ async function refresh() {
   }
 }
 function choose(id) {
+  clearWhiteAnalysis();
   selected = id; regions = []; regionIndex = -1; scanImage = null; dragStart = null; photoCropping = false;
   $('canvas').setAttribute('aria-label', 'Scan crop editor');
   $('fineAngle').value = '0'; $('photo').style.transform = '';
@@ -126,9 +145,10 @@ function choose(id) {
     const info = item.metadata;
     $('date').value = info.date;
     $('tags').value = info.tags.join(', ');
+    $('description').value = info.description || '';
     $('approximate').checked = info.approximate;
     if (tab === 'imported') {
-      $('importedInfo').textContent = `Imported to Immich. Date: ${info.date || 'unknown'}${info.approximate ? ' (approximate)' : ''}. Tags: scanned, new${info.tags.length ? ', ' + info.tags.join(', ') : ''}. Remove new in Immich after reviewing faces and details.`;
+      $('importedInfo').textContent = `Imported to Immich. Date: ${info.date || 'unknown'}${info.approximate ? ' (approximate)' : ''}. Tags: scanned, new${info.tags.length ? ', ' + info.tags.join(', ') : ''}.${info.description ? ' Saved description: ' + info.description + '.' : ''} Remove new in Immich after reviewing faces and details.`;
     }
   }
   lockReview();
@@ -268,6 +288,11 @@ function drawRegions() {
     }
     if (!photoCropping) $('rm').value = (r.margin * 100).toFixed(3);
   }
+  updateAnalyzeRegionsButton();
+}
+function updateAnalyzeRegionsButton() {
+  $('analyzeRegions').disabled = !regions.length || regionIndex < 0 ||
+    ['rx', 'ry', 'rw', 'rh', 'ra', 'rm'].some(id => !$(id).validity.valid || $(id).value === '');
 }
 function point(event) {
   const box = $('canvas').getBoundingClientRect();
@@ -290,6 +315,7 @@ $('canvas').addEventListener('pointerup', event => {
   if (!dragStart) return;
   const region = rectangle(dragStart, point(event)); dragStart = null;
   if (region.w >= .005 && region.h >= .005) {
+    clearWhiteAnalysis();
     if (photoCropping) regions = [region];
     else regions.push(region);
     regionIndex = regions.length - 1;
@@ -299,26 +325,49 @@ $('canvas').addEventListener('pointerup', event => {
 $('canvas').addEventListener('pointercancel', () => { dragStart = null; paint(); });
 for (const [field, key] of [['rx','x'], ['ry','y'], ['rw','w'], ['rh','h'], ['ra','angle']]) {
   $(field).addEventListener('input', () => {
+    clearWhiteAnalysis();
+    updateAnalyzeRegionsButton();
     if (regionIndex < 0 || !$(field).validity.valid || !$(field).value) return;
     regions[regionIndex][key] = Number($(field).value) / (key === 'angle' ? 1 : 100);
     paint();
   });
 }
 $('rm').addEventListener('input', () => {
+  clearWhiteAnalysis();
+  updateAnalyzeRegionsButton();
   if (regionIndex < 0) return;
   $('process').disabled = !$('rm').validity.valid;
   if (!$('rm').validity.valid) return;
   regions[regionIndex].margin = Number($('rm').value) / 100;
   paint();
 });
-$('whole').addEventListener('click', () => { regions = [{x:.5, y:.5, w:1, h:1, angle:0, margin:state.margin}]; regionIndex=0; drawRegions(); paint(); });
-$('clear').addEventListener('click', () => { regions=[]; regionIndex=-1; drawRegions(); paint(); });
-$('removeRegion').addEventListener('click', () => { regions.splice(regionIndex, 1); regionIndex=regions.length-1; drawRegions(); paint(); });
+$('whole').addEventListener('click', () => { clearWhiteAnalysis(); regions = [{x:.5, y:.5, w:1, h:1, angle:0, margin:state.margin}]; regionIndex=0; drawRegions(); paint(); });
+$('clear').addEventListener('click', () => { clearWhiteAnalysis(); regions=[]; regionIndex=-1; drawRegions(); paint(); });
+$('removeRegion').addEventListener('click', () => { clearWhiteAnalysis(); regions.splice(regionIndex, 1); regionIndex=regions.length-1; drawRegions(); paint(); });
 $('detect').addEventListener('click', () => action(async () => {
   const id = selected;
   const result = await api('/scans/' + id + '/detect', {});
   if (selected !== id) return;
+  clearWhiteAnalysis();
   regions = result.regions.map(region => ({...region, margin:state.margin})); regionIndex=0; drawRegions(); paint(); notice(`Found ${regions.length} photo(s). Check the outlines, then create crops.`);
+}));
+$('analyzeRegions').addEventListener('click', () => action(async () => {
+  if ($('analyzeRegions').disabled) return;
+  const id = selected, version = whiteAnalysisVersion, proposed = JSON.stringify(regions);
+  notice('Measuring near-white pixels in proposed crops…');
+  const result = await api('/scans/' + id + '/whiteness', {regions});
+  if (tab !== 'scans' || selected !== id || version !== whiteAnalysisVersion || proposed !== JSON.stringify(regions)) return;
+  showWhiteAnalysis('region', result.percentages.map((_, index) => 'Photo ' + (index + 1)), result.percentages, result);
+  notice('Near-white measurements ready.');
+}));
+$('analyzePhoto').addEventListener('click', () => action(async () => {
+  const id = selected, version = whiteAnalysisVersion, name = current()?.name;
+  if (!id || !name) return;
+  notice('Measuring near-white pixels in the saved photo…');
+  const result = await api('/photos/' + id + '/whiteness');
+  if (tab !== 'photos' || selected !== id || version !== whiteAnalysisVersion) return;
+  showWhiteAnalysis('photo', [name], [result.percentage], result);
+  notice('Near-white measurement ready.');
 }));
 $('process').addEventListener('click', () => action(async () => {
   if (!selected || !regions.length || $('process').disabled) return;
@@ -343,7 +392,7 @@ $('upload').addEventListener('change', () => action(async () => {
   }
   $('upload').value = ''; notice('Scans added.'); await refresh();
 }));
-function reviewData() { return {date:$('date').value.trim(), tags:$('tags').value, approximate:$('approximate').checked}; }
+function reviewData() { return {date:$('date').value.trim(), tags:$('tags').value, description:$('description').value, approximate:$('approximate').checked}; }
 function nextPhoto() {
   const list = items(), index = list.findIndex(item => item.id === selected);
   choose(list[(index + 1) % list.length]?.id || null);
@@ -357,6 +406,12 @@ $('review').addEventListener('submit', event => {
   });
 });
 $('skip').addEventListener('click', nextPhoto);
+$('batchDescription').addEventListener('click', () => action(async () => {
+  if ($('batchDescription').disabled || !confirm('Replace the descriptions of all editable photos in Step 2 with this description? A blank description clears them. Imported, importing and partially uploaded photos are unchanged. Unsaved edits to other fields are not included.')) return;
+  const result = await api('/photos/description', {description: $('description').value});
+  await refresh();
+  notice(result.message);
+}));
 $('returnPhoto').addEventListener('click', () => action(async () => {
   if (!current() || !confirm('Return this photo to Step 1 for re-cropping? Its review details will not transfer. Other photos remain unchanged. In semi automatic mode the whole scan will be detected again, which can create duplicates of other photos, including imported ones. Switch to Manual first to crop manually.')) return;
   const result = await api('/photos/' + selected + '/return', {});
@@ -427,6 +482,7 @@ $('applyPhotoCrop').addEventListener('click', () => action(async () => {
   try { result = await api('/photos/' + id + '/crop', {region: regions[0]}); }
   finally { $('cancelPhotoCrop').disabled = false; }
   if (selected !== id || tab !== 'photos' || !photoCropping) return;
+  clearWhiteAnalysis();
   finishPhotoCrop();
   $('photo').src = '/api/image/photos/' + id + '?v=' + Date.now();
   notice(result.message);
@@ -455,6 +511,7 @@ $('applyFine').addEventListener('click', () => action(async () => {
   const id = selected;
   const result = await api('/photos/' + id + '/rotate', {degrees: Number($('fineAngle').value)});
   if (selected !== id || tab !== 'photos') return;
+  clearWhiteAnalysis();
   $('fineAngle').value = '0';
   previewFineRotation();
   $('photo').src = '/api/image/photos/' + id + '?v=' + Date.now();

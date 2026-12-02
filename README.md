@@ -42,8 +42,11 @@ automatic mode can also import waiting photos.
   refresh. Completed scans stay completed; original files and photo history
   are retained. Wait for queued work and file transfers to finish first.
 - **Cropped & rotated** — review the results, preview and apply rotations
-  using 90°, 45°, or 1° buttons or enter an angle in 0.1° increments, enter dates and
-  tags, save with Enter, or import. Use **Crop photo** to trim the current
+  using 90°, 45°, or 1° buttons or enter an angle in 0.1° increments, enter dates,
+  tags and a description, save with Enter, or import. Set a default description
+  in Settings for new crops, or use **Apply description to Step 2 queue** to
+  replace descriptions on all editable photos in the queue. Imported, importing
+  and partially uploaded photos are not changed. Use **Crop photo** to trim the current
   photo in place; its review details stay intact, but trimmed edges cannot be
   recovered there. **Remove photo** permanently deletes an unimported cropped
   image and its temporary upload file, while keeping the original scan and
@@ -74,6 +77,10 @@ percentage of its pixels has red, green and blue values of at least 245.
 Light photos can be skipped, so test the threshold before using automatic
 mode. If every crop is skipped, the scan is marked with an error for review;
 the original is retained. The filter does not affect existing crops.
+Use **Measure near-white pixels** in Step 1 to compare each proposed crop
+with the current threshold before processing, even when the filter is off.
+In Step 2 the measurement uses the saved JPEG, so compression or subsequent
+edits can make its percentage differ from the original filter measurement.
 
 Multiple separate photos per scan are supported. Coloured backing sheets
 work best; without a sheet, ImmiScan tries rectangular edge detection.
@@ -163,8 +170,10 @@ Each import gets:
 - your default and per-photo tags;
 - `date-approximate` when the date is partial or marked approximate.
 
-Permanent tags and capture dates are embedded in an upload copy using
-ExifTool. `new` is **not** embedded, so metadata extraction does not
+Permanent tags, capture dates and descriptions are embedded in an upload copy
+using ExifTool. Immich extracts the description during its metadata job.
+If an upload matches an existing duplicate, its existing description is not
+overwritten; edit it in Immich if needed. `new` is **not** embedded, so metadata extraction does not
 reintroduce the review marker from the JPEG.
 
 Enter a date as `YYYY`, `YYYY-MM` or `YYYY-MM-DD`, or leave it blank.
