@@ -44,8 +44,8 @@ async function action(callback, report = notice) {
   finally { loading = false; }
 }
 function items() {
-  if (tab === 'scans') return state.scans.filter(s => s.status !== 'processed' && !s.status.startsWith('ignored_'));
-  return state.photos.filter(p => tab === 'imported' ? p.status === 'imported' : !['imported', 'returned', 'discarded'].includes(p.status));
+  if (tab === 'scans') return state.scans.filter(s => !['processed', 'expired'].includes(s.status) && !s.status.startsWith('ignored_'));
+  return state.photos.filter(p => tab === 'imported' ? p.status === 'imported' : !['imported', 'returned', 'discarded', 'expired'].includes(p.status));
 }
 function current() { return items().find(item => item.id === selected); }
 function button(text, callback, className = '') {
@@ -99,8 +99,8 @@ async function refresh() {
     initialNavigation = false;
     if (!userNavigated && state.mode === 'semi') switchTab('photos');
   }
-  $('scanCount').textContent = state.scans.filter(s => s.status !== 'processed' && !s.status.startsWith('ignored_')).length;
-  $('photoCount').textContent = state.photos.filter(p => !['imported', 'returned', 'discarded'].includes(p.status)).length;
+  $('scanCount').textContent = state.scans.filter(s => !['processed', 'expired'].includes(s.status) && !s.status.startsWith('ignored_')).length;
+  $('photoCount').textContent = state.photos.filter(p => !['imported', 'returned', 'discarded', 'expired'].includes(p.status)).length;
   $('importCount').textContent = state.photos.filter(p => p.status === 'imported').length;
   $('modeSelect').value = state.mode;
   $('activity').textContent = state.active ? 'Working — ' + state.active.split(':')[0] : 'Ready';
@@ -141,14 +141,15 @@ function choose(id) {
     image.onerror = () => notice('Cannot preview this scan. Check its error message or upload a readable copy.');
     image.src = '/api/image/scans/' + id;
   } else {
-    $('photo').src = '/api/image/photos/' + id + '?v=' + Date.now();
+    $('photo').hidden = !item.file_available;
+    if (item.file_available) $('photo').src = '/api/image/photos/' + id + '?v=' + Date.now();
     const info = item.metadata;
     $('date').value = info.date;
     $('tags').value = info.tags.join(', ');
     $('description').value = info.description || '';
     $('approximate').checked = info.approximate;
     if (tab === 'imported') {
-      $('importedInfo').textContent = `Imported to Immich. Date: ${info.date || 'unknown'}${info.approximate ? ' (approximate)' : ''}. Tags: scanned, new${info.tags.length ? ', ' + info.tags.join(', ') : ''}.${info.description ? ' Saved description: ' + info.description + '.' : ''} Remove new in Immich after reviewing faces and details.`;
+      $('importedInfo').textContent = `Imported to Immich.${item.file_available ? '' : ' Local image removed by data cleanup.'} Date: ${info.date || 'unknown'}${info.approximate ? ' (approximate)' : ''}. Tags: scanned, new${info.tags.length ? ', ' + info.tags.join(', ') : ''}.${info.description ? ' Saved description: ' + info.description + '.' : ''} Remove new in Immich after reviewing faces and details.`;
     }
   }
   lockReview();
@@ -380,7 +381,7 @@ $('ignoreScan').addEventListener('click', () => action(async () => {
   await refresh(); notice(result.message);
 }));
 $('refreshScans').addEventListener('click', () => action(async () => {
-  if (!confirm('Refresh Step 1 from the watched folder? Entries not matching a current file, including browser uploads, will be hidden. Duplicate entries with the same name and content will be ignored. Completed scans stay completed; all originals and photos are kept.')) return;
+  if (!confirm('Check the watched folder for scans? Successfully copied files will be removed from the scanner folder. Existing scans and photos will be kept.')) return;
   notice('Refreshing Step 1; checking scan contents…');
   const result = await api('/scans/refresh', {});
   await refresh(); notice(result.message);
@@ -551,6 +552,7 @@ $('settings').addEventListener('submit', event => {
     }
     data.margin /= 100; data.min_photo_area /= 100;
     if (!confirmModeChange(data.mode)) return;
+    if (data.retention_mode === 'all' && !confirm('This can permanently delete unimported scans and photos after the selected number of days. Continue?')) return;
     await api('/settings', data); await loadSettings(); await refresh(); settingsNotice('Settings saved.');
   }, settingsNotice);
 });

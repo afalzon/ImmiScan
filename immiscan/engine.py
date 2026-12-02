@@ -4,6 +4,7 @@ import logging
 import math
 import os
 import queue
+import re
 import shutil
 import threading
 import time
@@ -22,7 +23,7 @@ HANDLED = (OSError, ValueError, ImportFailure, cv2.error, Image.DecompressionBom
 
 
 def source_fingerprint(source: Path, stat: os.stat_result) -> str:
-    signature = (stat.st_size, stat.st_mtime_ns)
+    signature = (stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_dev, stat.st_ino)
     return hashlib.sha256(f"{source.resolve()}:{signature}".encode()).hexdigest()
 
 
@@ -31,7 +32,8 @@ def file_hash(path: Path) -> str:
     with path.open("rb") as file:
         digest = hashlib.file_digest(file, "sha256").hexdigest()
     after = path.stat()
-    if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
+    if (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns, before.st_ctime_ns) != (
+            after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns):
         raise ValueError(f"{path.name} changed while refreshing. Wait until copying finishes and try again.")
     return digest
 
@@ -46,6 +48,7 @@ class Engine:
         self.observed = {}
         self.message = ""
         self.active = ""
+        self.last_cleanup = float("-inf")
 
     def start(self):
         self.thread = threading.Thread(target=self.run, name="immiscan-worker", daemon=True)
@@ -68,8 +71,14 @@ class Engine:
             if fingerprint:
                 with self.store.connect() as db:
                     old = db.execute("SELECT id FROM scans WHERE fingerprint=?", (fingerprint,)).fetchone()
+                    stat = source.stat()
+                    legacy = hashlib.sha256(f"{source.resolve()}:{(stat.st_size, stat.st_mtime_ns)}".encode()).hexdigest()
+                    previous = db.execute("SELECT id, original FROM scans WHERE fingerprint=?", (legacy,)).fetchone()
                 if old:
                     return old[0]
+                if previous and previous["original"] and Path(previous["original"]).is_file():
+                    if file_hash(source) == file_hash(Path(previous["original"])):
+                        return previous["id"]
             config = self.store.config()
             scan_id = uuid.uuid4().hex
             directory = Path(config["originals"])
@@ -83,7 +92,8 @@ class Engine:
                     dst.flush()
                     os.fsync(dst.fileno())
                 after = source.stat()
-                if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
+                if (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns, before.st_ctime_ns) != (
+                        after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns):
                     raise ValueError("Scan changed during copying; wait until the scanner finishes.")
                 imaging.load_image(temporary)
                 os.replace(temporary, destination)
@@ -96,6 +106,28 @@ class Engine:
                 raise
             return scan_id
 
+    def finish_inbox_copy(self, pending: Path, scan_id: str, expected: os.stat_result | None = None):
+        scan = self.store.item("scans", scan_id)
+        original = Path(scan["original"]) if scan["original"] else None
+        stat = pending.lstat()
+        same_file = expected is None or (
+            stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns
+        ) == (expected.st_dev, expected.st_ino, expected.st_size, expected.st_mtime_ns)
+        if (pending.is_symlink() or not pending.is_file() or not same_file or not original
+                or not original.is_file() or file_hash(pending) != file_hash(original)):
+            recovered = pending.parent / f"recovered-{uuid.uuid4().hex}{pending.suffix}"
+            os.link(pending, recovered, follow_symlinks=False)
+            pending.unlink()
+            raise ValueError(f"Scanner file changed or its saved copy is unavailable; kept it as {recovered.name}.")
+        pending.unlink()
+        with self.store.connect() as db:
+            db.execute("UPDATE scans SET fingerprint=NULL WHERE id=?", (scan_id,))
+
+    def clear_inbox_copy(self, source: Path, scan_id: str, expected: os.stat_result):
+        pending = source.with_name(f".immiscan-pending-{scan_id}-{uuid.uuid4().hex}{source.suffix.lower()}")
+        source.rename(pending)
+        self.finish_inbox_copy(pending, scan_id, expected)
+
     def watch(self):
         config = self.store.config()
         if not config["watch_enabled"]:
@@ -103,16 +135,29 @@ class Engine:
         inbox = Path(config["inbox"])
         seen = {}
         for source in sorted(inbox.iterdir()):
+            pending = re.fullmatch(r"\.immiscan-pending-([0-9a-f]{32})-[0-9a-f]{32}\.[a-z]+", source.name)
+            if pending:
+                try:
+                    stat = source.lstat()
+                    signature = (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+                    seen[str(source)] = signature
+                    if self.observed.get(str(source)) != signature or time.time() - stat.st_mtime < 5:
+                        continue
+                    self.finish_inbox_copy(source, pending.group(1))
+                except HANDLED as error:
+                    self.message = f"Cannot clear scanner file {source.name}: {error}"
+                    log.error("%s", self.message)
+                continue
             if source.is_symlink() or not source.is_file() or source.suffix.lower() not in imaging.EXTENSIONS:
                 continue
             stat = source.stat()
-            signature = (stat.st_size, stat.st_mtime_ns)
+            signature = (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
             seen[str(source)] = signature
             if not stat.st_size or self.observed.get(str(source)) != signature or time.time() - stat.st_mtime < 5:
                 continue
             fingerprint = source_fingerprint(source, stat)
             try:
-                self.ingest(source, fingerprint)
+                scan_id = self.ingest(source, fingerprint)
             except HANDLED as error:
                 # Remember failed files so an unreadable scan does not retry forever.
                 with self.store.connect() as db:
@@ -120,6 +165,12 @@ class Engine:
                                (uuid.uuid4().hex, fingerprint, source.name, "", str(error)[:1000]))
                 self.message = f"{source.name}: {error}"
                 log.error("Inbox scan rejected: %s", self.message)
+                continue
+            try:
+                self.clear_inbox_copy(source, scan_id, stat)
+            except HANDLED as error:
+                self.message = f"Cannot clear scanner file {source.name}: {error}"
+                log.error("%s", self.message)
         self.observed = seen
 
     def ignore_scan(self, scan_id: str):
@@ -131,7 +182,7 @@ class Engine:
                 raise ValueError("This scan is not available to ignore.")
             with self.store.connect() as db:
                 db.execute("UPDATE scans SET status=? WHERE id=?", ("ignored_" + scan["status"], scan_id))
-            self.message = f"Ignored {scan['name']} in Step 1. Refresh to restore it if it is still in the watched folder."
+            self.message = f"Ignored {scan['name']} in Step 1. Its saved original and photos were kept."
 
     def refresh_scans(self) -> dict:
         with self.lock:
@@ -140,72 +191,28 @@ class Engine:
             inbox = Path(self.store.config()["inbox"])
             sources = []
             for source in sorted(inbox.iterdir()):
+                if source.name.startswith(".immiscan-pending-"):
+                    raise ValueError("A scanner file is awaiting cleanup. Wait for the worker and check its message.")
                 if source.is_symlink() or not source.is_file() or source.suffix.lower() not in imaging.EXTENSIONS:
                     continue
                 stat = source.stat()
                 if not stat.st_size or time.time() - stat.st_mtime < 5:
                     raise ValueError(f"{source.name} may still be copying. Wait until it is finished and refresh again.")
-                digest = file_hash(source)
-                after = source.stat()
-                if (stat.st_size, stat.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
-                    raise ValueError(f"{source.name} changed while refreshing. Wait until copying finishes and try again.")
-                sources.append((source, source_fingerprint(source, stat), digest))
+                sources.append((source, source_fingerprint(source, stat), stat))
 
             with self.store.connect() as db:
-                scans = [dict(row) for row in db.execute("SELECT * FROM scans ORDER BY created, rowid")]
-            by_fingerprint = {scan["fingerprint"]: scan for scan in scans if scan["fingerprint"]}
-            by_name = {}
-            for scan in scans:
-                by_name.setdefault(scan["name"], []).append(scan)
-            selected = set()
-            fingerprint_updates = []
-            hashes = {}
+                existing = {row["id"] for row in db.execute("SELECT id FROM scans")}
             added = 0
-            for source, fingerprint, digest in sources:
-                exact = by_fingerprint.get(fingerprint)
-                candidates = []
-                for scan in by_name.get(source.name, []):
-                    if scan["id"] in selected:
-                        continue
-                    original = Path(scan["original"]) if scan["original"] else None
-                    if original and original.is_file():
-                        if scan["id"] not in hashes:
-                            hashes[scan["id"]] = file_hash(original)
-                        if hashes[scan["id"]] == digest:
-                            candidates.append(scan)
-                if exact and exact not in candidates:
-                    if not exact["original"] or not Path(exact["original"]).is_file():
-                        raise ValueError(f"The saved original for {source.name} is unavailable. Restore it before refreshing.")
-                    raise ValueError(f"{source.name} changed without its file size or timestamp changing. Save it again and refresh.")
-                if candidates:
-                    def priority(scan):
-                        status = scan["status"].removeprefix("ignored_")
-                        return ({"recrop": 0, "processed": 1, "inbox": 2, "error": 3}.get(status, 4),
-                                scan["fingerprint"] != fingerprint)
-                    scan = min(candidates, key=priority)
-                    if not exact and scan["fingerprint"] != fingerprint:
-                        fingerprint_updates.append((fingerprint, scan["id"]))
-                else:
-                    scan_id = self.ingest(source, fingerprint)
-                    scan = self.store.item("scans", scan_id)
-                    scans.append(scan)
-                    by_name.setdefault(scan["name"], []).append(scan)
-                    by_fingerprint[fingerprint] = scan
-                    added += 1
-                selected.add(scan["id"])
-
-            hidden = 0
-            with self.store.connect() as db:
-                db.executemany("UPDATE scans SET fingerprint=? WHERE id=?", fingerprint_updates)
-                for scan in scans:
-                    status = scan["status"]
-                    if scan["id"] in selected and status.startswith("ignored_"):
-                        db.execute("UPDATE scans SET status=? WHERE id=?", (status.removeprefix("ignored_"), scan["id"]))
-                    elif scan["id"] not in selected and status in {"inbox", "error", "recrop"}:
-                        db.execute("UPDATE scans SET status=? WHERE id=?", ("ignored_" + status, scan["id"]))
-                        hidden += 1
-            self.message = f"Step 1 refreshed from the watched folder. Added {added} scan(s); ignored {hidden} unmatched or duplicate entry/entries. Originals and photos were kept."
-            return {"message": self.message, "added": added, "ignored": hidden}
+            for source, fingerprint, stat in sources:
+                scan_id = self.ingest(source, fingerprint)
+                added += scan_id not in existing
+                scan = self.store.item("scans", scan_id)
+                if scan["status"].startswith("ignored_"):
+                    with self.store.connect() as db:
+                        db.execute("UPDATE scans SET status=? WHERE id=?", (scan["status"].removeprefix("ignored_"), scan_id))
+                self.clear_inbox_copy(source, scan_id, stat)
+            self.message = f"Step 1 refreshed from the watched folder. Added {added} scan(s); existing scans and photos were kept."
+            return {"message": self.message, "added": added, "ignored": 0}
 
     def detect(self, scan_id: str) -> dict:
         scan = self.store.item("scans", scan_id)
@@ -297,7 +304,7 @@ class Engine:
             with self.store.connect() as db:
                 rows = db.execute("""
                     SELECT id, metadata, status, asset_id FROM photos
-                    WHERE status NOT IN ('imported', 'returned', 'discarded')
+                    WHERE status NOT IN ('imported', 'returned', 'discarded', 'expired')
                 """).fetchall()
                 updates = []
                 protected = 0
@@ -368,7 +375,7 @@ class Engine:
                 """).fetchall()
                 protected = db.execute("""
                     SELECT COUNT(*) FROM photos
-                    WHERE status NOT IN ('imported', 'returned', 'discarded')
+                    WHERE status NOT IN ('imported', 'returned', 'discarded', 'expired')
                       AND (status NOT IN ('review', 'error') OR (asset_id IS NOT NULL AND asset_id != ''))
                 """).fetchone()[0]
                 eligible, missing = [], []
@@ -450,7 +457,7 @@ class Engine:
                     tags.append("date-approximate")
                 client.tag(asset_id, list(dict.fromkeys(tags)))
                 with self.store.connect() as db:
-                    db.execute("UPDATE photos SET status='imported', error='' WHERE id=?", (photo_id,))
+                    db.execute("UPDATE photos SET status='imported', imported_at=CURRENT_TIMESTAMP, error='' WHERE id=?", (photo_id,))
                 Path(photo["path"]).with_suffix(".upload.jpg").unlink(missing_ok=True)
                 self.message = f"Imported {photo['name']}."
             except HANDLED as error:
@@ -460,9 +467,70 @@ class Engine:
                 if client:
                     client.close()
 
+    def cleanup_data(self):
+        config = self.store.config()
+        mode, days = config["retention_mode"], config["retention_days"]
+        if mode == "off" or not self.tasks.empty():
+            return
+        with self.store.connect() as db:
+            scans = [dict(row) for row in db.execute(
+                "SELECT *, julianday('now') - julianday(created) >= ? AS old FROM scans", (days,))]
+            photos = [dict(row) for row in db.execute("""
+                SELECT *, julianday('now') - julianday(
+                    CASE WHEN status='imported' THEN imported_at ELSE created END
+                ) >= ? AS old FROM photos
+            """, (days,))]
+        by_scan = {}
+        for photo in photos:
+            by_scan.setdefault(photo["scan_id"], []).append(photo)
+
+        def remove_file(value):
+            if not value:
+                return
+            path = Path(value)
+            if not path.resolve().is_relative_to(self.store.root) or path.resolve() == self.store.root:
+                raise ValueError(f"Refusing to clean a file outside the data folder: {path}")
+            path.unlink(missing_ok=True)
+
+        removed = 0
+        if mode in {"imported_all", "all"}:
+            for photo in photos:
+                if not photo["path"] or not photo["old"] or (mode != "all" and photo["status"] != "imported"):
+                    continue
+                path = Path(photo["path"])
+                remove_file(str(path.with_suffix(".upload.jpg")))
+                remove_file(str(path))
+                status = photo["status"] if photo["status"] in {"imported", "returned", "discarded"} else "expired"
+                with self.store.connect() as db:
+                    db.execute("UPDATE photos SET path='', status=? WHERE id=?", (status, photo["id"]))
+                removed += 1
+        for scan in scans:
+            if not scan["original"] or not scan["old"]:
+                continue
+            relevant = [photo for photo in by_scan.get(scan["id"], []) if photo["status"] not in {"returned", "discarded"}]
+            if mode != "all":
+                eligible = (scan["status"] == "processed" and bool(relevant)
+                            and all(photo["status"] == "imported" and photo["old"] for photo in relevant))
+            else:
+                eligible = all(photo["old"] for photo in relevant)
+            if not eligible:
+                continue
+            remove_file(scan["original"])
+            status = scan["status"] if scan["status"] == "processed" else "expired"
+            with self.store.connect() as db:
+                db.execute("UPDATE scans SET original='', status=? WHERE id=?", (status, scan["id"]))
+            removed += 1
+        if removed:
+            self.message = f"Data cleanup removed {removed} expired file(s)."
+            log.info("%s", self.message)
+
     def tick(self):
         with self.lock:
             self.watch()
+            now = time.monotonic()
+            if now - self.last_cleanup >= 3600 and self.tasks.empty():
+                self.cleanup_data()
+                self.last_cleanup = now
             try:
                 task, item_id, options = self.tasks.get_nowait()
             except queue.Empty:

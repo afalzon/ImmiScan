@@ -198,6 +198,17 @@
         <label>Cropped directory (inside /data)<input name="cropped" required></label>
       </div>
       <p class="muted">These are paths inside the container. Host NAS paths are mapped in Compose. Folder changes affect new files only; existing files are not moved. Keep /data backed up, including its private database and saved API key.</p>
+      <h2>Data cleanup</h2>
+      <div class="grid">
+        <label>Remove local files<select name="retention_mode">
+          <option value="off">Never</option>
+          <option value="imported_originals">Imported originals only</option>
+          <option value="imported_all">Imported originals and crops</option>
+          <option value="all">All originals and crops, including unimported</option>
+        </select></label>
+        <label>Keep for (days)<input name="retention_days" type="number" min="1" max="36500" step="1" required></label>
+      </div>
+      <p class="muted">Imported files are kept for this many days after successful import. Originals are kept until all active photos from the scan qualify. The all-files option permanently deletes unimported work after this many days from creation. Imported history remains, but removed local images cannot be previewed or re-cropped. Back up /data.</p>
       <div class="toolbar">
         <button type="submit">Save settings</button>
         <button type="button" id="test" class="secondary">Test saved connection</button>
@@ -205,6 +216,6 @@
       </div>
     </form>
   </main>
-  <footer>ImmiScan · Originals preserved. Memories rediscovered.</footer>
+  <footer>ImmiScan · Scanned photos, sorted and imported.</footer>
 </body>
 </html>

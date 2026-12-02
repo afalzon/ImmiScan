@@ -101,7 +101,9 @@ def create_app(root: Path, input_root: Path, password: str) -> Flask:
                 data.pop("api_key", None)
             if clear_key:
                 data["api_key"] = ""
-            return jsonify(store.save_config(data))
+            result = store.save_config(data)
+            engine.last_cleanup = float("-inf")
+            return jsonify(result)
 
     @app.post("/api/test-connection")
     def test_connection():

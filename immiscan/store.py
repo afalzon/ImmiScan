@@ -50,6 +50,10 @@ class Store:
                     created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
                 );
             """)
+            columns = {row["name"] for row in db.execute("PRAGMA table_info(photos)")}
+            if "imported_at" not in columns:
+                db.execute("ALTER TABLE photos ADD COLUMN imported_at TEXT")
+                db.execute("UPDATE photos SET imported_at=CURRENT_TIMESTAMP WHERE status='imported'")
             db.execute("INSERT OR IGNORE INTO config VALUES (1, ?)", (json.dumps(self.defaults()),))
             db.execute("UPDATE scans SET status='error', error='Processing interrupted; retry this scan.' WHERE status='processing'")
             db.execute("UPDATE photos SET status='error', error='Import interrupted; retry to verify the existing upload.' WHERE status='importing'")
@@ -61,7 +65,8 @@ class Store:
                 "cropped": str(self.root / "cropped"), "backing_enabled": True,
                 "backing_colour": "#ff00ff", "colour_tolerance": 55,
                 "margin": 0.008, "min_photo_area": 0.04, "default_tags": "", "default_date": "", "default_description": "",
-                "watch_enabled": True, "blank_filter_enabled": False, "blank_white_percent": 98}
+                "watch_enabled": True, "blank_filter_enabled": False, "blank_white_percent": 98,
+                "retention_mode": "imported_all", "retention_days": 15}
 
     @contextlib.contextmanager
     def connect(self):
@@ -81,6 +86,8 @@ class Store:
         config.setdefault("blank_filter_enabled", False)
         config.setdefault("blank_white_percent", 98)
         config.setdefault("default_description", "")
+        config.setdefault("retention_mode", "imported_all")
+        config.setdefault("retention_days", 15)
         if public:
             config["api_key_set"] = bool(config.pop("api_key"))
         return config
@@ -90,6 +97,11 @@ class Store:
         if set(data) - set(config):
             raise ValueError("Unknown settings field.")
         config.update(data)
+        if config["retention_mode"] not in {"off", "imported_originals", "imported_all", "all"}:
+            raise ValueError("Choose a valid data cleanup option.")
+        if (isinstance(config["retention_days"], bool) or not isinstance(config["retention_days"], int)
+                or not 1 <= config["retention_days"] <= 36500):
+            raise ValueError("Data retention must be between 1 and 36500 days.")
         if config["mode"] not in {"manual", "semi", "automatic"}:
             raise ValueError("Choose manual, semi or automatic mode.")
         for key in ("watch_enabled", "backing_enabled", "blank_filter_enabled"):
@@ -144,6 +156,7 @@ class Store:
         with self.connect() as db:
             result = [dict(row) for row in db.execute(f"SELECT * FROM {table} ORDER BY created, rowid")]
         for row in result:
+            row["file_available"] = bool(row["original" if table == "scans" else "path"])
             for key in ("path", "original", "fingerprint"):
                 row.pop(key, None)
             if "metadata" in row:
