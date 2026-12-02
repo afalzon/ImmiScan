@@ -91,7 +91,7 @@ function choose(id) {
   selected = id; regions = []; regionIndex = -1; scanImage = null; dragStart = null; photoCropping = false;
   $('canvas').setAttribute('aria-label', 'Scan crop editor');
   $('fineAngle').value = '0'; $('photo').style.transform = '';
-  sidebar(); drawRegions();
+  sidebar(); drawRegions(); updateCropPreview();
   const item = current();
   $('selectedName').textContent = item ? item.name : '';
   $('viewerEmpty').hidden = !!item;
@@ -142,32 +142,79 @@ function switchTab(next) {
 }
 for (const element of document.querySelectorAll('[data-tab]')) element.addEventListener('click', () => switchTab(element.dataset.tab));
 
+function updateCropPreview() {
+  const region = regions[regionIndex], panel = $('cropPreviewPanel');
+  panel.hidden = tab !== 'scans' || !scanImage || !region;
+  if (panel.hidden) return;
+  const number = regionIndex + 1;
+  $('cropPreviewTitle').textContent = `Photo ${number} preview`;
+  const canvas = $('cropPreview'), ctx = canvas.getContext('2d');
+  canvas.setAttribute('aria-label', `Photo ${number} crop preview`);
+  const iw = scanImage.naturalWidth, ih = scanImage.naturalHeight;
+  const factor = 1 + 2 * region.margin;
+  const width = region.w * iw * factor, height = region.h * ih * factor;
+  const scale = Math.min(1, 720 / Math.max(width, height));
+  canvas.width = Math.max(1, Math.round(width * scale));
+  canvas.height = Math.max(1, Math.round(height * scale));
+  const angle = region.angle * Math.PI / 180, cx = region.x * iw, cy = region.y * ih;
+  const extentX = (Math.abs(width * Math.cos(angle)) + Math.abs(height * Math.sin(angle))) / 2;
+  const extentY = (Math.abs(width * Math.sin(angle)) + Math.abs(height * Math.cos(angle))) / 2;
+  const left = Math.min(0, cx - extentX - 1), top = Math.min(0, cy - extentY - 1);
+  const right = Math.max(iw, cx + extentX + 1), bottom = Math.max(ih, cy + extentY + 1);
+  ctx.translate(canvas.width / 2, canvas.height / 2);
+  ctx.scale(canvas.width / width, canvas.height / height);
+  ctx.rotate(-angle);
+  ctx.translate(-cx, -cy);
+  ctx.drawImage(scanImage, 0, 0);
+  if (left < 0) ctx.drawImage(scanImage, 0, 0, 1, ih, left, 0, -left, ih);
+  if (right > iw) ctx.drawImage(scanImage, iw - 1, 0, 1, ih, iw, 0, right - iw, ih);
+  if (top < 0) ctx.drawImage(scanImage, 0, 0, iw, 1, 0, top, iw, -top);
+  if (bottom > ih) ctx.drawImage(scanImage, 0, ih - 1, iw, 1, 0, ih, iw, bottom - ih);
+  if (left < 0 && top < 0) ctx.drawImage(scanImage, 0, 0, 1, 1, left, top, -left, -top);
+  if (right > iw && top < 0) ctx.drawImage(scanImage, iw - 1, 0, 1, 1, iw, top, right - iw, -top);
+  if (left < 0 && bottom > ih) ctx.drawImage(scanImage, 0, ih - 1, 1, 1, left, ih, -left, bottom - ih);
+  if (right > iw && bottom > ih) ctx.drawImage(scanImage, iw - 1, ih - 1, 1, 1, iw, ih, right - iw, bottom - ih);
+}
+
 function paint(preview = null) {
   const canvas = $('canvas'), ctx = canvas.getContext('2d');
   ctx.clearRect(0, 0, canvas.width, canvas.height);
+  if (!preview) updateCropPreview();
   if (!scanImage) return;
   ctx.drawImage(scanImage, 0, 0);
+  const pixel = canvas.width / (canvas.getBoundingClientRect().width || canvas.width);
   const toDraw = preview ? (photoCropping ? [preview] : [...regions, preview]) : regions;
   toDraw.forEach((region, index) => {
     ctx.save();
     ctx.translate(region.x * canvas.width, region.y * canvas.height);
     ctx.rotate(region.angle * Math.PI / 180);
-    ctx.lineWidth = Math.max(canvas.width / 450, 2);
-    ctx.strokeStyle = index === regionIndex ? '#ffdb75' : '#9de2b1';
+    const colour = index === regionIndex ? '#ffdb75' : '#8be9f2';
     const w = region.w * canvas.width, h = region.h * canvas.height;
-    ctx.strokeRect(-w / 2, -h / 2, w, h);
+    function outline(width, height, dashed = false) {
+      ctx.setLineDash(dashed ? [8 * pixel, 5 * pixel] : []);
+      ctx.strokeStyle = '#080d13'; ctx.lineWidth = 6 * pixel;
+      ctx.strokeRect(-width / 2, -height / 2, width, height);
+      ctx.strokeStyle = colour; ctx.lineWidth = 3 * pixel;
+      ctx.strokeRect(-width / 2, -height / 2, width, height);
+    }
+    outline(w, h);
     if (region.margin) {
       const factor = 1 + 2 * region.margin;
-      ctx.setLineDash([ctx.lineWidth * 4, ctx.lineWidth * 3]);
-      ctx.strokeRect(-w * factor / 2, -h * factor / 2, w * factor, h * factor);
-      ctx.setLineDash([]);
+      outline(w * factor, h * factor, true);
     }
-    ctx.font = `${Math.max(canvas.width / 50, 18)}px sans-serif`;
-    ctx.fillStyle = '#ffdb75';
-    ctx.fillText(String(index + 1), -w / 2 + 8, -h / 2 + 28);
+    ctx.setLineDash([]);
+    ctx.font = `bold ${14 * pixel}px sans-serif`;
+    const label = String(index + 1), badgeWidth = Math.max(24 * pixel, ctx.measureText(label).width + 12 * pixel);
+    ctx.fillStyle = '#080d13';
+    ctx.fillRect(-w / 2, -h / 2, badgeWidth + 4 * pixel, 26 * pixel);
+    ctx.fillStyle = colour;
+    ctx.fillRect(-w / 2 + 2 * pixel, -h / 2 + 2 * pixel, badgeWidth, 22 * pixel);
+    ctx.fillStyle = '#080d13'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    ctx.fillText(label, -w / 2 + 2 * pixel + badgeWidth / 2, -h / 2 + 13 * pixel);
     ctx.restore();
   });
 }
+window.addEventListener('resize', () => { if (scanImage) paint(); });
 function drawRegions() {
   const list = $('regions'); list.replaceChildren();
   regions.forEach((region, index) => list.append(button('Photo ' + (index + 1), () => {

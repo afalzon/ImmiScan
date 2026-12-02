@@ -26,7 +26,10 @@ waiting scans and photos. It does not retry failed items indefinitely.
   multi-region crop editor. Drag a rectangle for each photo, or detect
   outlines. Adjust the centre, dimensions, deskew angle and margin for each
   photo. Margins start at the configured default; negative margins trim and
-  positive margins expand the crop. The dashed outline shows the final crop.
+  positive margins expand the crop. When a margin is applied, the dashed
+  outline shows the final crop.
+  Select a numbered photo to see its crop, margin and deskew in the preview
+  beside the scan.
   **Ignore scan** hides a selected entry without deleting its original or
   photos. **Refresh Step 1** reconciles the queue with the current watched
   folder, hiding unmatched entries (including browser uploads) and identical

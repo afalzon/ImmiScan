@@ -43,15 +43,24 @@
         <p id="empty" class="muted">No scans yet. Upload a scan or add one to your watched folder.</p>
       </aside>
       <div>
-        <div class="viewer">
-          <canvas id="canvas" aria-label="Scan crop editor"></canvas>
-          <img id="photo" alt="Selected photo" hidden>
-          <p id="viewerEmpty">Select an image to get started.</p>
+        <div class="viewer-layout">
+          <div class="viewer">
+            <canvas id="canvas" aria-label="Scan crop editor"></canvas>
+            <img id="photo" alt="Selected photo" hidden>
+            <p id="viewerEmpty">Select an image to get started.</p>
+          </div>
+          <aside id="cropPreviewPanel" class="crop-preview" aria-labelledby="cropPreviewTitle" hidden>
+            <h2 id="cropPreviewTitle">Crop preview</h2>
+            <div class="crop-preview-image">
+              <canvas id="cropPreview" role="img" aria-label="Selected crop preview"></canvas>
+            </div>
+            <p class="muted">Preview includes the margin and deskew. Select a photo below to inspect another crop.</p>
+          </aside>
         </div>
         <p id="selectedName" class="muted"></p>
         <div id="scanTools" class="card" hidden>
           <h2>Find your photos</h2>
-          <p>Detect outlines or drag on the image to draw each photo. Select a region below to adjust its margin and boundaries. The dashed outline shows the final crop. Originals are always kept.</p>
+          <p>Detect outlines or drag on the image to draw each photo. Select a numbered region below to preview it and adjust its boundaries. A dashed outline shows the final crop when a margin is applied. Originals are always kept.</p>
           <p id="recropHint" class="warning" hidden>Returned for re-cropping. Draw only the photos you want to replace; existing crops from this scan stay in their current steps.</p>
           <div class="toolbar">
             <button id="detect">Detect photos</button>
