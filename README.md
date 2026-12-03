@@ -42,7 +42,9 @@ automatic mode can also import waiting photos.
   file transfers to finish first.
 - **Cropped & rotated** — review the results, preview and apply rotations
   using 90°, 45°, or 1° buttons or enter an angle in 0.1° increments, enter dates,
-  tags and a description, save with Enter, or import. Set a default description
+  tags and a description, save with Enter, or import. Enable **Show alignment grid**
+  beside the rotation controls for fixed guides while straightening. The grid
+  is preview-only and is never saved into the photo. Set a default description
   in Settings for new crops, or use **Apply description to Step 2 queue** to
   replace descriptions on all editable photos in the queue. Imported, importing
   and partially uploaded photos are not changed. Use **Crop photo** to trim the current

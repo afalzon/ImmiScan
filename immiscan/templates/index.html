@@ -60,6 +60,7 @@
           <div class="viewer">
             <canvas id="canvas" aria-label="Scan crop editor"></canvas>
             <img id="photo" alt="Selected photo" hidden>
+            <div id="rotationGrid" aria-hidden="true" hidden></div>
             <p id="viewerEmpty">Select an image to get started.</p>
           </div>
           <aside id="cropPreviewPanel" class="crop-preview" aria-labelledby="cropPreviewTitle" hidden>
@@ -134,6 +135,7 @@
           </div>
           <div class="fine-rotation">
             <label for="fineAngle">Rotation preview (degrees)</label>
+            <label class="check"><input id="showRotationGrid" type="checkbox"> Show alignment grid</label>
             <div class="toolbar">
               <button id="rotateLeft90" type="button" class="secondary" aria-label="Rotate preview 90 degrees left">−90°</button>
               <button id="rotateLeft45" type="button" class="secondary" aria-label="Rotate preview 45 degrees left">−45°</button>

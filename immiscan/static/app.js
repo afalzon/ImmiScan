@@ -86,6 +86,7 @@ function sidebar() {
 }
 function lockReview() {
   const item = current();
+  $('rotationGrid').hidden = !$('showRotationGrid').checked || tab !== 'photos' || !item || photoCropping || $('photo').hidden;
   const automaticRunning = state.mode === 'automatic';
   const locked = !item || item.status === 'importing' || !!item.asset_id || automaticRunning;
   const pendingRotation = !$('fineAngle').validity.valid || $('fineAngle').value === '' || Number($('fineAngle').value) !== 0;
@@ -124,6 +125,7 @@ function choose(id) {
   selected = id; regions = []; regionIndex = -1; scanImage = null; dragStart = null; photoCropping = false;
   $('canvas').setAttribute('aria-label', 'Scan crop editor');
   $('fineAngle').value = '0'; $('photo').style.transform = '';
+  $('rotationGrid').hidden = true;
   sidebar(); drawRegions(); updateCropPreview();
   const item = current();
   $('selectedName').textContent = item ? item.name : '';
@@ -506,6 +508,7 @@ function previewFineRotation() {
   $('photo').style.transform = angle ? `rotate(${angle}deg) scale(0.8)` : '';
   lockReview();
 }
+$('showRotationGrid').addEventListener('change', lockReview);
 $('fineAngle').addEventListener('input', previewFineRotation);
 for (const [id, delta] of [['rotateLeft90', -90], ['rotateLeft45', -45], ['fineLeft', -1],
   ['fineRight', 1], ['rotateRight45', 45], ['rotateRight90', 90]]) {
