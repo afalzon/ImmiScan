@@ -1,0 +1,5 @@
+services:
+  immiscan:
+    image: immiscan:local
+    pull_policy: build
+    build: .

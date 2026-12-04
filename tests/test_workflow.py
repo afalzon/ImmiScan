@@ -13,9 +13,12 @@ from PIL import Image, ImageDraw
 
 from immiscan import __version__
 from immiscan import imaging
+from immiscan.__main__ import main
+from immiscan.configuration import apply_environment
 from immiscan.engine import Engine
 from immiscan.immich import ImportFailure, prepare_upload
 from immiscan.store import Store, metadata
+from immiscan.profiles import Profiles
 from immiscan.web import create_app
 
 
@@ -45,6 +48,104 @@ class Fixture(unittest.TestCase):
         scan_image().save(path)
         os.utime(path, (time.time() - 10, time.time() - 10))
         return path
+
+
+class ConfigurationTests(Fixture):
+    def test_every_setting_and_explicit_startup_precedence(self):
+        profiles = Profiles(self.store.root, self.inbox)
+        defaults = self.store.defaults()
+        environment = {f"IMMISCAN_{key.upper()}": str(value).lower() if isinstance(value, bool) else str(value)
+                       for key, value in defaults.items()}
+        environment.update(IMMISCAN_MODE="semi", IMMISCAN_BLANK_WHITE_PERCENT="99.5",
+                           IMMISCAN_DEFAULT_DESCRIPTION="Scanned family photos")
+        apply_environment(profiles, environment)
+        self.assertEqual(self.store.config()["mode"], "semi")
+        self.assertEqual(self.store.config()["blank_white_percent"], 99.5)
+        self.store.save_config({"mode": "manual", "default_tags": "from UI"})
+        apply_environment(profiles, {"IMMISCAN_MODE": "semi"})
+        self.assertEqual(self.store.config()["mode"], "semi")
+        self.assertEqual(self.store.config()["default_tags"], "from UI")
+        apply_environment(profiles, {})
+        self.assertEqual(self.store.config()["default_description"], "Scanned family photos")
+        apply_environment(profiles, {"IMMISCAN_API_KEY": "configured-key"})
+        apply_environment(profiles, {"IMMISCAN_API_KEY": ""})
+        self.assertEqual(self.store.config()["api_key"], "")
+
+    def test_invalid_settings_fail_before_workers_start(self):
+        profiles = Profiles(self.store.root, self.inbox)
+        for environment in ({"IMMISCAN_MODE": "auto"}, {"IMMISCAN_WATCH_ENABLED": ""},
+                            {"IMMISCAN_MARGIN": "nan"}, {"IMMISCAN_RETENTION_DAYS": "1.5"},
+                            {"IMMISCAN_RETENTION_DAYS": "0"}, {"IMMISCAN_PROFILES": "{"},
+                            {"IMMISCAN_PROFILES": "{}"}, {"IMMISCAN_MDOE": "semi"},
+                            {"IMMISCAN_SECURE_COOKIE": "true"},
+                            {"IMMISCAN_MODE": "automatic"},
+                            {"IMMISCAN_ORIGINALS": str(self.store.root / "profiles" / "shared")}):
+            with self.subTest(environment=environment), self.assertRaises(ValueError):
+                apply_environment(profiles, environment)
+            self.assertFalse(profiles.running)
+            self.assertEqual(self.store.config()["mode"], "manual")
+        environment = {"DATA_DIR": str(self.store.root), "INPUT_ROOT": str(self.inbox),
+                       "IMMISCAN_PASSWORD": "test-password", "IMMISCAN_MODE": "automatic"}
+        with patch.dict(os.environ, environment, clear=True), patch("os.umask"), \
+                patch.object(Profiles, "start") as start, patch("immiscan.__main__.serve") as serve:
+            with self.assertRaises(ValueError):
+                main()
+            start.assert_not_called()
+            serve.assert_not_called()
+
+    def test_profile_provisioning_isolated_idempotent_and_keeps_password_changes(self):
+        family, alice = self.inbox / "family", self.inbox / "alice"
+        family.mkdir()
+        alice.mkdir()
+        entries = [{"name": "Family", "kind": "open", "input_root": str(family),
+                    "settings": {"mode": "semi", "default_tags": "family", "cropped": "processed"}},
+                   {"name": "Alice", "kind": "user", "username": "alice", "password": "temporary-password",
+                    "input_root": str(alice), "settings": {"server_url": "https://immich.example",
+                    "api_key": "alice-key", "mode": "automatic"}}]
+        environment = {"IMMISCAN_DEFAULT_TAGS": "admin", "IMMISCAN_API_KEY": "admin-key",
+                       "IMMISCAN_PROFILES": json.dumps(entries)}
+        with patch.dict(os.environ, environment, clear=True):
+            app = create_app(self.store.root, self.inbox, "test-password")
+        profiles = app.extensions["profiles"]
+        by_name = {profile["name"]: profile for profile in profiles.list()}
+        family_store = profiles.engines[by_name["Family"]["id"]].store
+        alice_id = by_name["Alice"]["id"]
+        self.assertEqual(family_store.config()["api_key"], "")
+        self.assertEqual(family_store.config()["cropped"], str(family_store.root / "processed"))
+        self.assertEqual(profiles.engines[alice_id].store.config()["api_key"], "alice-key")
+        profiles.change_password(alice_id, "temporary-password", "new-password-123")
+        family_store.save_config({"mode": "manual", "default_description": "from UI"})
+        restarted = Profiles(self.store.root, self.inbox)
+        apply_environment(restarted, environment)
+        self.assertEqual(restarted.list(), profiles.list())
+        self.assertEqual(restarted.engines[by_name["Family"]["id"]].store.config()["mode"], "semi")
+        self.assertEqual(restarted.engines[by_name["Family"]["id"]].store.config()["default_description"], "from UI")
+        self.assertEqual(restarted.item(alice_id)["must_change"], 0)
+        restarted.change_password(alice_id, "new-password-123", "another-password-123")
+        del entries[1]["password"]
+        apply_environment(restarted, {**environment, "IMMISCAN_PROFILES": json.dumps(entries)})
+        with self.assertRaises(ValueError):
+            restarted.change_password(alice_id, "temporary-password", "another-password-123")
+
+    def test_profile_conflicts_and_unsafe_settings_rejected(self):
+        folder = self.inbox / "family"
+        folder.mkdir()
+        profiles = Profiles(self.store.root, self.inbox)
+        entry = {"name": "Family", "kind": "open", "input_root": str(folder)}
+        apply_environment(profiles, {"IMMISCAN_PROFILES": json.dumps([entry])})
+        for entries in ([entry, {**entry, "name": "family"}],
+                        [{**entry, "kind": "user", "username": "alice"}],
+                        [{**entry, "input_root": str(self.inbox)}],
+                        [{**entry, "settings": {"cropped": "../outside"}}],
+                        [{**entry, "settings": {"mode": []}}],
+                        [{**entry, "settings": {"unknown": True}}],
+                        [{**entry, "username": "unexpected"}],
+                        [{**entry, "settings": {"inbox": str(self.inbox)}}]):
+            with self.subTest(entries=entries), self.assertRaises(ValueError):
+                apply_environment(profiles, {"IMMISCAN_PROFILES": json.dumps(entries)})
+        with self.assertRaises(ValueError):
+            apply_environment(profiles, {"IMMISCAN_INBOX": str(folder)})
+        self.assertEqual(len(profiles.list()), 1)
 
 
 class ImageTests(Fixture):

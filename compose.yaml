@@ -1,7 +1,8 @@
 services:
   immiscan:
-    build: .
-    image: immiscan:local
+    image: "${IMMISCAN_IMAGE:-ghcr.io/afalzon/immiscan:latest}"
+    env_file:
+      - .env
     user: "${PUID:-1000}:${PGID:-1000}"
     environment:
       IMMISCAN_PASSWORD: ${IMMISCAN_PASSWORD:?Set a strong IMMISCAN_PASSWORD in .env}
@@ -10,8 +11,16 @@ services:
     ports:
       - "${BIND_ADDRESS:-127.0.0.1}:${PORT:-8088}:8088"
     volumes:
-      - ${SCAN_PATH:-./input}:/input
-      - ${DATA_PATH:-./data}:/data
+      - type: bind
+        source: ${SCAN_PATH:-./input}
+        target: /input
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${DATA_PATH:-./data}
+        target: /data
+        bind:
+          create_host_path: false
     restart: unless-stopped
     stop_grace_period: 30s
     healthcheck:

@@ -114,6 +114,19 @@ class Profiles:
             if path == admin_inbox:
                 raise ValueError("This input folder is already used by the admin profile.")
 
+    def save_settings(self, profile_id: str, data: dict) -> dict:
+        engine = self.engines[profile_id]
+        with self.lock, engine.lock:
+            if "inbox" in data:
+                self.validate_inbox(profile_id, data["inbox"])
+            if profile_id == "admin":
+                for key in ("originals", "cropped"):
+                    if key in data and isinstance(data[key], str) and Path(data[key]).resolve().is_relative_to(self.root / "profiles"):
+                        raise ValueError("Admin output folders cannot be inside another profile's data directory.")
+            result = engine.store.save_config(data)
+            engine.last_cleanup = float("-inf")
+            return result
+
     def create(self, data: dict) -> dict:
         name, kind, username, input_folder = (data.get(key) for key in ("name", "kind", "username", "input_root"))
         if not isinstance(name, str) or not name.strip() or len(name.strip()) > 80:

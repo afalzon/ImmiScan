@@ -17,6 +17,7 @@ from werkzeug.local import LocalProxy
 from werkzeug.utils import secure_filename
 
 from . import __version__, imaging
+from .configuration import apply_environment
 from .engine import HANDLED
 from .immich import Immich
 from .profiles import Profiles
@@ -32,6 +33,7 @@ def create_app(root: Path, input_root: Path, password: str) -> Flask:
                       SESSION_COOKIE_SECURE=os.environ.get("IMMISCAN_SECURE_COOKIE") == "1",
                       PERMANENT_SESSION_LIFETIME=timedelta(hours=12), SESSION_REFRESH_EACH_REQUEST=False)
     profiles = Profiles(root, input_root)
+    apply_environment(profiles, os.environ)
     secret_path = profiles.root / ".session-key"
     try:
         fd = os.open(secret_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -260,23 +262,14 @@ def create_app(root: Path, input_root: Path, password: str) -> Flask:
     @app.post("/api/settings")
     def save_settings():
         data = body()
-        with profiles.lock, engine.lock:
-            if "inbox" in data:
-                profiles.validate_inbox(g.profile_id, data["inbox"])
-            if g.profile_id == "admin":
-                for key in ("originals", "cropped"):
-                    if key in data and isinstance(data[key], str) and Path(data[key]).resolve().is_relative_to(profiles.root / "profiles"):
-                        raise ValueError("Admin output folders cannot be inside another profile's data directory.")
-            clear_key = data.pop("clear_api_key", False)
-            if not isinstance(clear_key, bool):
-                raise ValueError("Invalid clear API key option.")
-            if not data.get("api_key") and not clear_key:
-                data.pop("api_key", None)
-            if clear_key:
-                data["api_key"] = ""
-            result = store.save_config(data)
-            engine.last_cleanup = float("-inf")
-            return jsonify(result)
+        clear_key = data.pop("clear_api_key", False)
+        if not isinstance(clear_key, bool):
+            raise ValueError("Invalid clear API key option.")
+        if not data.get("api_key") and not clear_key:
+            data.pop("api_key", None)
+        if clear_key:
+            data["api_key"] = ""
+        return jsonify(profiles.save_settings(g.profile_id, data))
 
     @app.post("/api/test-connection")
     def test_connection():
