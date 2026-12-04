@@ -86,7 +86,7 @@ Generate a unique password in a password manager, and read
 | `IMMISCAN_PASSWORD` | A strong password for the ImmiScan `admin` login, separate from Immich. Do not leave the example placeholder. |
 | `IMMISCAN_SECURE_COOKIE` | Set to `1` only when accessing ImmiScan exclusively over HTTPS. |
 | `PUID`, `PGID` | The container user's numeric IDs. Run `id` on the host to inspect your account. The user needs to read scans, write/delete in the scanner inbox, and write to the data folder. |
-| `TZ` | Container timezone, for example `UTC` or `Australia/Sydney`. See [Capture dates](#capture-dates) for how photo dates are written. and [https://en.wikipedia.org/wiki/List_of_tz_database_time_zones] (tz database) for a list of time zones|
+| `TZ` | Container timezone, for example `UTC` or `Australia/Sydney`. See [Capture dates](#capture-dates) for how photo dates are written, and the [tz database list](https://en.wikipedia.org/wiki/List_of_tz_database_time_zones) for available time zones. |
 | `BIND_ADDRESS` | `127.0.0.1` restricts access to the Docker host. For trusted LAN access, use the host's LAN IP. |
 | `PORT` | Host web-interface port; default `8088`. |
 | `SCAN_PATH` | Existing host scanner inbox, mounted as `/input`. |
